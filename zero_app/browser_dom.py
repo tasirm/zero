@@ -13,10 +13,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Any, Optional
 from urllib.parse import urlparse
 
 import httpx
+
+_CLOSED_PORT_UNTIL: dict[int, float] = {}
+_CLOSED_TTL_S = 30.0
+
+
+def reset_cdp_probe_cache() -> None:
+    """Clear negative-probe cache (e.g., after user launches Chrome with debugging port)."""
+    _CLOSED_PORT_UNTIL.clear()
 
 _BROWSER_EXES = ("chrome.exe", "msedge.exe", "brave.exe", "chromium.exe", "vivaldi.exe", "opera.exe", "arc.exe")
 _DOM_EXTRACT_JS = r"""(() => {
@@ -143,15 +152,21 @@ def cdp_launch_tip(exe_name: str = "msedge.exe", port: int = 9222) -> str:
     return f'{exe} --remote-debugging-port={int(port)} --remote-allow-origins=*'
 
 
-def discover_cdp_tabs(port: int = 9222, timeout_s: float = 0.18) -> list[dict[str, Any]]:
-    """Return active page targets from a loopback browser debug port (fast-fail if off)."""
+def discover_cdp_tabs(port: int = 9222, timeout_s: float = 0.14) -> list[dict[str, Any]]:
+    """Return active page targets from a loopback browser debug port (negative-cached 30s if closed)."""
+    p = int(port)
+    now = time.monotonic()
+    if now < _CLOSED_PORT_UNTIL.get(p, 0.0):
+        return []
     try:
-        r = httpx.get(f"http://127.0.0.1:{int(port)}/json/list", timeout=timeout_s)
+        r = httpx.get(f"http://127.0.0.1:{p}/json/list", timeout=timeout_s)
         if r.status_code != 200:
+            _CLOSED_PORT_UNTIL[p] = now + _CLOSED_TTL_S
             return []
         data = r.json()
         if not isinstance(data, list):
             return []
+        _CLOSED_PORT_UNTIL.pop(p, None)
         return [
             t for t in data
             if isinstance(t, dict)
@@ -160,6 +175,7 @@ def discover_cdp_tabs(port: int = 9222, timeout_s: float = 0.18) -> list[dict[st
             and _is_loopback_ws(str(t.get("webSocketDebuggerUrl") or ""))
         ]
     except Exception:
+        _CLOSED_PORT_UNTIL[p] = now + _CLOSED_TTL_S
         return []
 
 

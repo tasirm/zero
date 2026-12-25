@@ -538,7 +538,22 @@ def fast_uia_last_ms() -> float:
 
 
 def fast_hit_test(x: int, y: int, target_hwnd: int) -> Optional[bool]:
-    return _FAST_UIA.hit_test_hwnd(x, y, target_hwnd)
+    """In-process Win32 WindowFromPoint + GetAncestor(GA_ROOT) check (~0.02 ms vs ~20 ms PowerShell IPC)."""
+    if os.name != "nt" or not target_hwnd:
+        return None
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        u32 = ctypes.windll.user32
+        pt = wt.POINT(int(x), int(y))
+        hit = u32.WindowFromPoint(pt)
+        if not hit:
+            return False
+        root = int(u32.GetAncestor(hit, 2) or 0)  # GA_ROOT = 2
+        return root == int(target_hwnd)
+    except Exception:
+        return _FAST_UIA.hit_test_hwnd(x, y, target_hwnd)
 
 
 def is_secure_field_focused() -> Optional[bool]:

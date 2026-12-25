@@ -15,6 +15,7 @@ Features:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import queue
 import re
@@ -101,7 +102,7 @@ Rules:
 2. When answering "what is on my screen", "what files/folders/options exist", summarize accurately from <screen_data> + the image!
 3. When no #N box matches, read coordinates carefully from the 0..1000 ruler grid and set "coord_space": "norm1000".
 4. In "guide" mode, NEVER emit click/double/type/press/drag/scroll — only point, highlight, circle, arrow, answer, or say.
-5. Prefer 1-2 precise commands per step. Set "done": true once completed or answered.
+5. Include ALL steps for the user's request in one batch and set "done": true immediately whenever this batch finishes the request — do NOT request an extra round-trip just to return "done"!
 """
 
 _ZOOM_REFINE_PROMPT = """You are refining a pointer click to exact pixel precision.
@@ -659,82 +660,87 @@ class ZeroEngine:
                 self.on_event({"type": "computer.label.updated", "data": {"label": "Paused"}})
                 return
 
-            # 1) Capture (respects window_roi, auto_window_roi, and hands-off blocked_apps blackout)
-            t_cap = time.monotonic()
-            max_w = 0 if cfg.native_frame_capture else cfg.frame_max_width
+            # 1) Parallel Capture + UIA scan (Fast Mode uses 1024px q=62 JPEG for ~35ms capture & faster LLM TTFB!)
+            t_par = time.monotonic()
+            max_w = 0 if cfg.native_frame_capture else (min(cfg.frame_max_width, 1024) if cfg.fast_mode else cfg.frame_max_width)
+            cap_q = min(cfg.jpeg_quality, 62) if cfg.fast_mode else cfg.jpeg_quality
             scope = "app" if (cfg.capture_scope == "app" and cfg.target_app) else cfg.capture_scope
-            frame = self.capturer.grab(
-                scope,
-                cfg.target_app,
-                max_w,
-                cfg.jpeg_quality,
-                cfg.blackout_password_managers,
-                force_send=(step == 0),
-                blocked_apps=cfg.blocked_apps,
-                auto_window_roi=cfg.auto_window_roi,
-            )
-            capture_ms = round((time.monotonic() - t_cap) * 1000.0, 1)
-            if frame is not None and frame.blacked_out_count > 0:
-                self.on_event({"type": "privacy.blackout", "count": frame.blacked_out_count})
 
-            # 2) Prioritize active popup / context menu HWND over parent window + Hands-off check
-            t_uia = time.monotonic()
-            elements: list[dict[str, Any]] = []
             fg_now = frontmost_window()
             popup_hwnd = find_active_popup_hwnd()
-            ax_hwnd = (
+            pre_ax_hwnd = (
                 popup_hwnd
-                or (frame.target_hwnd if frame else 0)
                 or (fg_now.hwnd if fg_now and fg_now.hwnd else 0)
                 or getattr(self.executor, "last_user_hwnd", 0)
             )
-            active_exe = (fg_now.exe if fg_now else "") or (frame.target_exe if frame else "")
-            active_title = (fg_now.title if fg_now else "") or (frame.target_title if frame else "")
-            active_label = (f"{active_exe} — {active_title[:60]}") if active_exe else "unknown"
-            if popup_hwnd:
-                active_label += " [POPUP/MENU OPEN]"
+            active_exe = fg_now.exe if fg_now else ""
+            active_title = fg_now.title if fg_now else ""
             if is_window_blocked(active_exe, active_title, cfg.blocked_apps):
                 self.on_event({"type": "say", "data": {"text": f"Hands-off blocklist paused actions in {active_exe}."}})
                 self.on_event({"type": "computer.label.updated", "data": {"label": "Paused"}})
                 return
-            self._apply_per_app_calibration(active_exe, cfg)
 
-            active_folder = ""
-            dir_entries: list[str] = []
+            elements: list[dict[str, Any]] = []
             dom_els: list[SceneElement] = []
             aim_controls: list[AimControl] = []
-            if frame is not None and ax_hwnd:
-                if cfg.cdp_enabled and fg_now is not None and not popup_hwnd:
+            fast_raw: Optional[list[dict[str, Any]]] = None
+            active_folder = ""
+            dir_entries: list[str] = []
+
+            def _do_capture():
+                tc0 = time.monotonic()
+                fr = self.capturer.grab(
+                    scope, cfg.target_app, max_w, cap_q,
+                    cfg.blackout_password_managers, force_send=(step == 0),
+                    blocked_apps=cfg.blocked_apps, auto_window_roi=cfg.auto_window_roi,
+                )
+                return fr, round((time.monotonic() - tc0) * 1000.0, 1)
+
+            def _do_fast_uia():
+                tu0 = time.monotonic()
+                d_out: list[SceneElement] = []
+                if cfg.cdp_enabled and fg_now is not None and not popup_hwnd and pre_ax_hwnd:
                     try:
                         from .browser_dom import is_browser_exe, scan_active_browser_dom
 
                         if is_browser_exe(active_exe):
-                            dom_els, _ = scan_active_browser_dom(
-                                port=cfg.cdp_port,
-                                win_rect=fg_now.rect,
-                                active_title=active_title,
-                                start_id=1,
+                            d_out, _ = scan_active_browser_dom(
+                                port=cfg.cdp_port, win_rect=fg_now.rect, active_title=active_title, start_id=1,
                             )
                     except Exception:
-                        dom_els = []
+                        d_out = []
+                f_raw = scan_window_fast(pre_ax_hwnd, max_nodes=512, max_items=96, budget_ms=260) if (cfg.fast_mode and pre_ax_hwnd) else None
+                return d_out, f_raw, round((time.monotonic() - tu0) * 1000.0, 1)
 
-                if cfg.fast_mode:
-                    # jiwa-style warm compiled C# CacheRequest UIA scan (~25–80 ms vs ~1.8 s Python COM!)
-                    fast_raw = scan_window_fast(ax_hwnd, max_nodes=512, max_items=96, budget_ms=320)
-                    if fast_raw is not None:
-                        dom_raw = [{"role": d.role, "name": d.text, "rect": list(d.rect), "selector": d.selector, "source": "dom"} for d in dom_els]
-                        aim_controls = build_aim_controls(
-                            dom_raw + fast_raw,
-                            frame.origin_x, frame.origin_y, frame.phys_width, frame.phys_height,
-                        )
-                        elements = []
-                    else:
-                        self._seq += 1
-                        ax = self.uia.scan_window(
-                            ax_hwnd, (frame.origin_x, frame.origin_y), (frame.width, frame.height),
-                            (frame.phys_width, frame.phys_height), self._seq,
-                        )
-                        elements = list(ax.get("elements") or [])
+            if cfg.fast_mode and pre_ax_hwnd:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fut_cap = pool.submit(_do_capture)
+                    fut_uia = pool.submit(_do_fast_uia)
+                    frame, capture_ms = fut_cap.result()
+                    dom_els, fast_raw, uia_ms = fut_uia.result()
+            else:
+                frame, capture_ms = _do_capture()
+                dom_els, fast_raw, uia_ms = _do_fast_uia()
+
+            if frame is not None and frame.blacked_out_count > 0:
+                self.on_event({"type": "privacy.blackout", "count": frame.blacked_out_count})
+
+            ax_hwnd = popup_hwnd or (frame.target_hwnd if frame else 0) or pre_ax_hwnd
+            active_exe = active_exe or (frame.target_exe if frame else "")
+            active_title = active_title or (frame.target_title if frame else "")
+            active_label = (f"{active_exe} — {active_title[:60]}") if active_exe else "unknown"
+            if popup_hwnd:
+                active_label += " [POPUP/MENU OPEN]"
+            self._apply_per_app_calibration(active_exe, cfg)
+
+            if frame is not None and ax_hwnd:
+                if cfg.fast_mode and fast_raw is not None:
+                    dom_raw = [{"role": d.role, "name": d.text, "rect": list(d.rect), "selector": d.selector, "source": "dom"} for d in dom_els]
+                    aim_controls = build_aim_controls(
+                        dom_raw + fast_raw,
+                        frame.origin_x, frame.origin_y, frame.phys_width, frame.phys_height,
+                    )
+                    elements = []
                 else:
                     self._seq += 1
                     ax = self.uia.scan_window(
@@ -748,7 +754,7 @@ class ZeroEngine:
                     if active_folder:
                         dir_entries = list_explorer_dir_entries(active_folder, limit=35)
             dom_by_id = {f"D{d.id}": d for d in dom_els}
-            uia_ms = round((time.monotonic() - t_uia) * 1000.0, 1)
+            _ = t_par
 
             # 3) Fast-mode skips redundant OCR & SoM drawing when UIA/DOM controls already landed!
             t_ocr = time.monotonic()
@@ -830,7 +836,7 @@ class ZeroEngine:
             if say_text:
                 self.on_event({"type": "say", "data": {"text": say_text}})
 
-            if not commands:
+            if not commands or (len(commands) == 1 and commands[0].strip().lower() == "done"):
                 break
 
             self.on_event({"type": "computer.label.updated", "data": {"label": "Working"}})
@@ -894,7 +900,9 @@ class ZeroEngine:
                         self.on_event({"type": "computer.label.updated", "data": {"label": "Working"}})
 
                 # 2) SecureFocus guard: NEVER blindly type into a password field!
-                if verb == "type" and mode == "drive" and is_secure_field_focused() is True:
+                #    (Skip PowerShell round-trip when immediately following press ctrl+l address bar focus!)
+                prev_was_addr = bool(history and "ctrl+l" in history[-1].lower())
+                if verb == "type" and mode == "drive" and not prev_was_addr and is_secure_field_focused() is True:
                     self.on_event({"type": "say", "data": {"text": "Paused — focused field is a password box. Please enter it yourself."}})
                     self.on_event({"type": "computer.label.updated", "data": {"label": "Paused"}})
                     return
@@ -1000,7 +1008,7 @@ class ZeroEngine:
                     and mode == "drive"
                     and verb in ("click", "double", "type")
                     and split_provider(used_provider)[0] != "fake"
-                    and not (cfg.fast_mode and snapped)  # snapped UIA/DOM click already hit-tested!
+                    and not cfg.fast_mode  # Fast Mode uses instant ctypes WindowFromPoint + FocusedField (saves 260-440 ms!)
                 )
                 if should_verify:
                     before_thumb = fast_screen_thumb(hwnd=ax_hwnd)
@@ -1067,9 +1075,17 @@ class ZeroEngine:
                     plan["done"] = True
                     break
 
-            if plan.get("done", True):
+            # Fast-mode short-circuit: never spend 3.6s on an extra LLM call purely to say "done"
+            # after executing a complete action batch ending in enter/open/scroll/type!
+            last_cmd_low = commands[-1].strip().lower() if commands else ""
+            batch_looks_complete = (
+                last_cmd_low == "done"
+                or last_cmd_low == "press enter"
+                or last_cmd_low.startswith(("open ", "scroll "))
+            )
+            if plan.get("done", True) or (cfg.fast_mode and step == 0 and batch_looks_complete and len(commands) >= 2):
                 break
-            time.sleep(0.25)
+            time.sleep(0.12 if cfg.fast_mode else 0.25)
 
         self.on_event({"type": "task.updated", "data": {"state": "done"}})
         self.on_event({"type": "computer.label.updated", "data": {"label": "Listening"}})

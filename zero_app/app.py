@@ -889,7 +889,27 @@ class ZeroController:
                 return
             # Not found by local UIA/Desktop/Taskbar/OCR -> fall through cleanly to Vision AI!
 
-        # 2) SMART LOCAL OPEN: "open microsoft edge" launches ANY installed Windows app directly!
+        # 2) SMART LOCAL URL / APP OPEN: "open github.com", "go to reddit.com", "open chrome and go to github.com" (0 API!)
+        m_url_nav = _re.match(
+            r"^(?:(?:open|switch\s+to)\s+(?:chrome|edge|brave|firefox)\s+and\s+)?(?:open|go\s+to|visit|navigate\s+to|launch)\s+(?:(?:https?://)?([a-zA-Z0-9\-]+(?:\.[a-zA-Z0-9\-]+)*\.(?:com|org|net|io|dev|ai|app|in|co|edu|gov|tv|me|gg)(?:/\S*)?))(?:\s+in\s+(?:a\s+)?new\s+tab)?$",
+            text.strip(),
+            _re.I,
+        )
+        if m_url_nav and self.cfg.mode in ("drive", "background"):
+            import webbrowser
+
+            raw_dom = m_url_nav.group(1).strip()
+            target_url = raw_dom if raw_dom.lower().startswith(("http://", "https://")) else f"https://{raw_dom}"
+            t0 = time.monotonic()
+            webbrowser.open_new_tab(target_url)
+            lat_ms = (time.monotonic() - t0) * 1000.0
+            self.popover.set_task_title(text)
+            self.popover.add_step(f"⚡ Opened {target_url}  ({lat_ms:.0f} ms · 0 API)", "#34C77B")
+            self.quota.record_request(self._active_provider, instant=True)
+            self._refresh_quota_ui()
+            append_history({"mode": self.cfg.mode, "line": f"Opened {target_url}", "text": text, "latency_ms": lat_ms, "source": "local-url", "status": "ok"})
+            return
+
         open_m = _re.match(r"^(?:open|launch|start)\s+(.+)$", text.strip(), _re.I)
         if open_m and not _re.match(r"^(https?://|mailto:)", open_m.group(1).strip(), _re.I):
             app_query = open_m.group(1).strip(" ?.!'\"")

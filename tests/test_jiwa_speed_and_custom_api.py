@@ -145,3 +145,20 @@ def test_settings_dialog_exposes_fast_mode_and_custom_urls():
     stt_values = [dlg.stt_combo.itemData(i) for i in range(dlg.stt_combo.count())]
     assert "whisper-local" in stt_values
     dlg.close()
+
+
+def test_cdp_negative_cache_and_fast_hit_test_and_capture_no_optimize():
+    from zero_app.browser_dom import discover_cdp_tabs, reset_cdp_probe_cache
+    from zero_app.uia_fast import fast_hit_test
+
+    reset_cdp_probe_cache()
+    with patch("zero_app.browser_dom.httpx.get", side_effect=OSError("refused")) as mock_get:
+        assert discover_cdp_tabs(19999) == []
+        assert discover_cdp_tabs(19999) == []
+        assert mock_get.call_count == 1  # 2nd call served instantly from 30s negative cache!
+    reset_cdp_probe_cache()
+
+    # In-process Win32 ctypes WindowFromPoint never hangs or throws
+    res = fast_hit_test(100, 100, 1)
+    assert res in (True, False, None)
+

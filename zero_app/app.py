@@ -1092,19 +1092,24 @@ class ZeroController:
         self.overlay.handle_overlay_event({"kind": "move_companion", "x": cx, "y": cy, "label": "", "ghost": False})
 
     def open_settings(self, tab_index: int = 0) -> None:
-        dlg = SettingsDialog(
-            self.cfg,
-            self.quota,
-            self._apply_settings,
-            initial_tab=tab_index,
-            parent=self.popover,
-            diagnostics_fn=self._diagnostics_rows,
-            on_repair_brain=self.restart_brain_async,
-            remote_url=self.remote.url,
-            routines_list=self.routines.list_names(),
-            on_test_calibration=self.test_pointer_calibration,
-        )
-        dlg.exec()
+        try:
+            dlg = SettingsDialog(
+                self.cfg,
+                self.quota,
+                self._apply_settings,
+                initial_tab=tab_index,
+                parent=self.popover,
+                diagnostics_fn=self._diagnostics_rows,
+                on_repair_brain=self.restart_brain_async,
+                remote_url=self.remote.url,
+                routines_list=self.routines.list_names(),
+                on_test_calibration=self.test_pointer_calibration,
+            )
+            dlg.exec()
+        except Exception as exc:
+            err = scrub_secret(f"Settings failed to open: {exc}")
+            self.popover.add_step(f"✕ {err}", "#F05665")
+            QMessageBox.critical(self.popover, "Zero Settings Error", err)
 
     def _apply_settings(self, new_cfg: AppConfig, need_restart: bool) -> None:
         self.cfg = new_cfg

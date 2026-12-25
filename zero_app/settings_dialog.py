@@ -84,7 +84,11 @@ class SettingsDialog(QDialog):
         self.tabs.addTab(self._build_history_tab(), "History & Latency")
         self.tabs.addTab(self._build_diagnostics_tab(), "Diagnostics")
         self.tabs.addTab(self._build_about_tab(), "About")
+        self._diag_loaded = False
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         self.tabs.setCurrentIndex(max(0, min(7, initial_tab)))
+        if initial_tab == 6:
+            self._populate_diagnostics()
         root.addWidget(self.tabs, 1)
 
         foot = QHBoxLayout()
@@ -558,16 +562,11 @@ class SettingsDialog(QDialog):
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(10)
 
-        rows = self._diagnostics_fn() if self._diagnostics_fn else []
-        table = QTableWidget(len(rows), 3)
-        table.setHorizontalHeaderLabels(["Check", "Status", "Details"])
-        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        for i, r in enumerate(rows):
-            table.setItem(i, 0, QTableWidgetItem(str(r["name"])))
-            table.setItem(i, 1, QTableWidgetItem("OK" if r["ok"] else "Attention"))
-            table.setItem(i, 2, QTableWidgetItem(str(r["detail"])))
-        layout.addWidget(table, 1)
+        self._diag_table = QTableWidget(0, 3)
+        self._diag_table.setHorizontalHeaderLabels(["Check", "Status", "Details"])
+        self._diag_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self._diag_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        layout.addWidget(self._diag_table, 1)
 
         btn_row = QHBoxLayout()
         if self._routines_list:
@@ -576,13 +575,31 @@ class SettingsDialog(QDialog):
             btn_row.addWidget(rlbl, 1)
         else:
             btn_row.addStretch()
-        repair_btn = QPushButton("Repair / Restart Brain")
+        refresh_btn = QPushButton("Re-run Checks")
+        refresh_btn.clicked.connect(lambda: self._populate_diagnostics(force=True))
+        btn_row.addWidget(refresh_btn)
+        repair_btn = QPushButton("Restart AI Engine")
         repair_btn.setObjectName("PrimaryBtn")
         if self._on_repair_brain:
             repair_btn.clicked.connect(lambda: (self._on_repair_brain(), self.accept()))
         btn_row.addWidget(repair_btn)
         layout.addLayout(btn_row)
         return w
+
+    def _on_tab_changed(self, index: int) -> None:
+        if index == 6 and not self._diag_loaded:
+            self._populate_diagnostics()
+
+    def _populate_diagnostics(self, force: bool = False) -> None:
+        if self._diag_loaded and not force:
+            return
+        self._diag_loaded = True
+        rows = self._diagnostics_fn() if self._diagnostics_fn else []
+        self._diag_table.setRowCount(len(rows))
+        for i, r in enumerate(rows):
+            self._diag_table.setItem(i, 0, QTableWidgetItem(str(r["name"])))
+            self._diag_table.setItem(i, 1, QTableWidgetItem("OK" if r["ok"] else "Attention"))
+            self._diag_table.setItem(i, 2, QTableWidgetItem(str(r["detail"])))
 
     # ---------------- Tab 7: About Igris & Creator Fingerprint ----------------
     def _build_about_tab(self) -> QWidget:
@@ -593,7 +610,6 @@ class SettingsDialog(QDialog):
             CREATOR_NAME,
             CREATOR_TAGLINE,
             REPO_URL,
-            UPSTREAM_CREDIT,
             WEBSITE_URL,
             __version__,
         )
@@ -639,8 +655,8 @@ class SettingsDialog(QDialog):
             "• Autonomous voice + screen control ($0 free-tier smart guard)\n"
             "• Hinglish & Indian English voice understanding\n"
             "• Precision glowing Skydive-style cursor, Mini-Dock & Guide arrows\n"
-            "• Always-listening hands-free voice, routines, workspaces & remote\n\n"
-            f"{UPSTREAM_CREDIT}"
+            "• Always-listening hands-free voice, routines, workspaces & remote\n"
+            "• 100% standalone native multi-provider engine (Gemini · NVIDIA · OpenRouter · Ollama)"
         )
         desc.setWordWrap(True)
         desc.setStyleSheet("color: #969CB0; font-size: 12px;")

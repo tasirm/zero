@@ -250,6 +250,32 @@ def normalize_hinglish_command(text: str) -> str:
     if low in ("upar scroll karo", "thoda upar", "scroll upar"):
         return "scroll up"
 
+    # ---------- Multi-clause Hinglish navigation & window tiling (jiwa-style instant bypass) ----------
+    if re.search(r"\b(?:aadha|adha|half)\s+page\s+(?:neeche|niche|down)\b", low):
+        return "scroll down"
+    if re.search(r"\b(?:aadha|adha|half)\s+page\s+(?:upar|up)\b", low):
+        return "scroll up"
+    m_nt_site = re.match(
+        r"^(?:naye|naya|new)\s+tab\s+(?:mein|me|pe|par)\s+(.+?)\s+(?:kholo|khol\s+do|open\s+karo|chalao)$",
+        stripped,
+        re.I,
+    )
+    if m_nt_site:
+        site = m_nt_site.group(1).strip()
+        return f"search google for {site}" if " " in site else f"open https://www.{site.lower()}.com"
+    m_snap_h = re.match(
+        r"^(?:is|ye|yeh)\s+window\s+ko\s+(left|right|top|bottom|center)\s+(?:side\s+)?(?:mein|me|pe|par)?\s*(?:laga\s+do|snap\s+karo|kar\s+do|rakho)$",
+        low,
+    )
+    if m_snap_h:
+        return f"snap {m_snap_h.group(1)}"
+    m_side = re.match(
+        r"^(.+?)\s+(?:aur|and)\s+(.+?)\s+(?:ko\s+)?side\s+by\s+side\s+(?:laga\s+do|kar\s+do|rakho|tile\s+karo)$",
+        low,
+    )
+    if m_side:
+        return f"split {m_side.group(1).strip()} left and {m_side.group(2).strip()} right"
+
     # ---------- OCR / Translate / Search ----------
     if low in ("screen padho", "ye kya likha hai", "yeh kya likha hai", "isme kya likha hai", "screen pe kya hai", "error copy karo"):
         return "read text on screen"

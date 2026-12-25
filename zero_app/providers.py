@@ -1,11 +1,13 @@
 """Multi-provider REST vision clients for Zero Desktop AI.
 
 Supports:
-- Google Gemini (generateContent with inline base64 JPEG)
+- Google Gemini (generateContent + native desktop tool-calling)
 - NVIDIA Nemotron / NIM (OpenAI-compatible /chat/completions)
 - OpenRouter (OpenAI-compatible /chat/completions)
 - OpenAI / DeepSeek (OpenAI-compatible /chat/completions)
 - Ollama Local (/api/chat)
+- LM Studio Local (http://127.0.0.1:1234/v1/chat/completions)
+- Custom OpenAI-Compatible API (vLLM / llama.cpp / custom base URL, optional API key)
 
 Uses KeyPool rotation and HTTP 429 cooldown failover cleanly.
 """
@@ -13,12 +15,50 @@ Uses KeyPool rotation and HTTP 429 cooldown failover cleanly.
 from __future__ import annotations
 
 import base64
-from typing import Any, Callable
+import json
+from typing import Any, Callable, Optional
 
 import httpx
 
 from .config import AppConfig, NVIDIA_NIM_BASE_URL, split_provider
 from .credentials import get_keys, key_pool, scrub_secret
+
+# Native structured desktop tool declaration (jiwa-style single-turn batching + target snapping + effect safety)
+DESKTOP_TOOL_ACTIONS = [
+    "click", "double", "right_click", "move", "scroll", "drag",
+    "type", "press", "open", "point", "highlight", "circle", "arrow", "answer", "wait", "done",
+]
+DESKTOP_TOOL_EFFECTS = ["none", "send", "delete", "pay", "run", "upload", "agree"]
+
+DESKTOP_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["steps"],
+    "properties": {
+        "say": {"type": "string", "description": "Optional short reply to the user."},
+        "done": {"type": "boolean", "description": "True when the user's request is complete."},
+        "steps": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 5,
+            "items": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {"type": "string", "enum": DESKTOP_TOOL_ACTIONS},
+                    "x": {"type": "integer", "minimum": 0, "maximum": 1000},
+                    "y": {"type": "integer", "minimum": 0, "maximum": 1000},
+                    "x2": {"type": "integer", "minimum": 0, "maximum": 1000},
+                    "y2": {"type": "integer", "minimum": 0, "maximum": 1000},
+                    "dx": {"type": "integer"},
+                    "dy": {"type": "integer"},
+                    "target": {"type": "string", "description": "Exact visible label of the control to click (enables local 0-API snapping!)."},
+                    "text": {"type": "string", "description": "Text to type, hotkey combo, app/drive to open, or answer text."},
+                    "effect": {"type": "string", "enum": DESKTOP_TOOL_EFFECTS},
+                },
+            },
+        },
+    },
+}
 
 
 def extract_gemini_text(payload: dict[str, Any]) -> str:
@@ -26,6 +66,10 @@ def extract_gemini_text(payload: dict[str, Any]) -> str:
     if not cands:
         return ""
     parts = ((cands[0].get("content") or {}).get("parts")) or []
+    for p in parts:
+        fc = p.get("functionCall")
+        if isinstance(fc, dict) and fc.get("name") == "desktop":
+            return json.dumps(fc.get("args") or {})
     return "\n".join(str(p.get("text", "")) for p in parts if p.get("text")).strip()
 
 
@@ -34,10 +78,32 @@ def extract_openai_text(payload: dict[str, Any]) -> str:
     if not choices:
         return ""
     msg = choices[0].get("message") or {}
+    tcs = msg.get("tool_calls") or []
+    for tc in tcs:
+        fn = (tc or {}).get("function") or {}
+        if fn.get("name") == "desktop" and fn.get("arguments"):
+            return str(fn["arguments"])
     content = msg.get("content", "")
     if isinstance(content, list):
         return "\n".join(str(item.get("text", "")) for item in content if isinstance(item, dict)).strip()
     return str(content or "").strip()
+
+
+def _resolve_openai_base(vendor: str, cfg: AppConfig) -> Optional[str]:
+    if vendor == "nvidia":
+        return NVIDIA_NIM_BASE_URL
+    if vendor == "openrouter":
+        return "https://openrouter.ai/api/v1"
+    if vendor == "openai":
+        return "https://api.openai.com/v1"
+    if vendor == "deepseek":
+        return "https://api.deepseek.com/v1"
+    if vendor == "lmstudio":
+        return (cfg.custom_llm_base_url or "http://127.0.0.1:1234/v1").rstrip("/")
+    if vendor in ("custom", "vllm", "local"):
+        base = (cfg.custom_llm_base_url or "").strip().rstrip("/")
+        return base if base else None
+    return None
 
 
 def call_vision_provider(
@@ -49,10 +115,11 @@ def call_vision_provider(
     cfg: AppConfig,
     is_cancelled: Callable[[], bool],
     max_tokens: int = 512,
+    use_tools: bool = False,
 ) -> tuple[str, str, int]:
-    """Call a single provider across its encrypted key pool.
+    """Call a single provider across its encrypted key pool (optional native desktop tool-calling).
 
-    Returns (raw_text, error_message, last_http_status).
+    Returns (raw_text_or_tool_json, error_message, last_http_status).
     """
     vendor, model = split_provider(provider_spec)
     img_b64 = base64.b64encode(img_jpeg).decode("ascii") if img_jpeg else ""
@@ -92,20 +159,24 @@ def call_vision_provider(
             if is_cancelled():
                 return "", "cancelled", 0
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+            body: dict[str, Any] = {
+                "contents": [{"parts": parts}],
+                "generationConfig": {
+                    "temperature": 0.1,
+                    "maxOutputTokens": max_tokens,
+                },
+            }
+            if use_tools:
+                body["tools"] = [{"functionDeclarations": [{
+                    "name": "desktop",
+                    "description": "Execute 1-5 ordered desktop actions. Always supply 'target' label when clicking a named control.",
+                    "parameters": DESKTOP_TOOL_SCHEMA,
+                }]}]
+                body["toolConfig"] = {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["desktop"]}}
+            else:
+                body["generationConfig"]["responseMimeType"] = "application/json"
             try:
-                r = client.post(
-                    url,
-                    params={"key": secret},
-                    json={
-                        "contents": [{"parts": parts}],
-                        "generationConfig": {
-                            "temperature": 0.1,
-                            "maxOutputTokens": max_tokens,
-                            "responseMimeType": "application/json",
-                        },
-                    },
-                    timeout=25.0,
-                )
+                r = client.post(url, params={"key": secret}, json=body, timeout=25.0)
                 last_status = r.status_code
                 if r.status_code == 200:
                     if key_id != "env":
@@ -121,66 +192,85 @@ def call_vision_provider(
                         key_pool.record_invalid("gemini", key_id)
                     last_err = f"HTTP {r.status_code} invalid Gemini key"
                     continue
+                if r.status_code == 400 and use_tools:
+                    # Retry cleanly without toolConfig on older models that reject function calling
+                    return call_vision_provider(
+                        client, provider_spec, system_prompt, user_prompt, img_jpeg,
+                        cfg, is_cancelled, max_tokens=max_tokens, use_tools=False,
+                    )
                 last_err = f"Gemini HTTP {r.status_code}: {r.text[:160]}"
             except Exception as exc:
                 last_err = scrub_secret(f"Gemini error: {exc}")
         return "", last_err or "All Gemini keys failed", last_status
 
-    if vendor in ("nvidia", "openrouter", "openai", "deepseek"):
-        base_map = {
-            "nvidia": NVIDIA_NIM_BASE_URL,
-            "openrouter": "https://openrouter.ai/api/v1",
-            "openai": "https://api.openai.com/v1",
-            "deepseek": "https://api.deepseek.com/v1",
-        }
+    base = _resolve_openai_base(vendor, cfg)
+    if base is not None:
+        is_local = vendor in ("lmstudio", "custom", "vllm", "local")
         keys = get_keys(vendor, mode=cfg.key_rotation_mode)
+        if not keys and is_local:
+            keys = [("local", "local", "not-needed")]
         if not keys:
             return "", f"No {vendor} API key configured. Add one in Settings → API Keys.", 401
         content: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
         if img_b64:
             content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}})
-        url = f"{base_map[vendor]}/chat/completions"
+        url = f"{base}/chat/completions"
         last_err, last_status = "", 0
         for key_id, _, secret in keys:
             if is_cancelled():
                 return "", "cancelled", 0
-            headers = {"Authorization": f"Bearer {secret}", "Content-Type": "application/json"}
+            headers = {"Content-Type": "application/json"}
+            if secret and secret != "not-needed":
+                headers["Authorization"] = f"Bearer {secret}"
             if vendor == "openrouter":
                 headers["HTTP-Referer"] = "https://askzero.vercel.app"
                 headers["X-Title"] = "Zero Desktop AI"
-            try:
-                r = client.post(
-                    url,
-                    headers=headers,
-                    json={
-                        "model": model,
-                        "temperature": 0.1,
-                        "max_tokens": max_tokens,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": content},
-                        ],
+            body: dict[str, Any] = {
+                "model": model or "local-model",
+                "temperature": 0.1,
+                "max_tokens": max_tokens,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": content},
+                ],
+            }
+            if use_tools and not is_local:
+                body["tools"] = [{
+                    "type": "function",
+                    "function": {
+                        "name": "desktop",
+                        "description": "Execute 1-5 ordered desktop actions. Always supply 'target' label when clicking a named control.",
+                        "parameters": DESKTOP_TOOL_SCHEMA,
                     },
-                    timeout=28.0,
-                )
+                }]
+                body["tool_choice"] = {"type": "function", "function": {"name": "desktop"}}
+            try:
+                r = client.post(url, headers=headers, json=body, timeout=45.0 if is_local else 28.0)
                 last_status = r.status_code
                 if r.status_code == 200:
-                    if key_id != "env":
+                    if key_id not in ("env", "local"):
                         key_pool.record_success(vendor, key_id)
                     return extract_openai_text(r.json()), "", 200
                 if r.status_code == 429:
-                    if key_id != "env":
+                    if key_id not in ("env", "local"):
                         key_pool.record_rate_limit(vendor, key_id, cooldown_s=90)
                     last_err = f"HTTP 429 rate limit on {vendor} key"
                     continue
                 if r.status_code in (401, 403):
-                    if key_id != "env":
+                    if key_id not in ("env", "local"):
                         key_pool.record_invalid(vendor, key_id)
                     last_err = f"HTTP {r.status_code} invalid {vendor} key"
                     continue
+                if r.status_code in (400, 422) and use_tools:
+                    return call_vision_provider(
+                        client, provider_spec, system_prompt, user_prompt, img_jpeg,
+                        cfg, is_cancelled, max_tokens=max_tokens, use_tools=False,
+                    )
                 last_err = f"{vendor} HTTP {r.status_code}: {r.text[:160]}"
             except Exception as exc:
                 last_err = scrub_secret(f"{vendor} error: {exc}")
         return "", last_err or f"All {vendor} keys failed", last_status
 
+    if vendor in ("custom", "vllm", "local"):
+        return "", "Set Custom LLM Base URL in Settings → Models & $0 (e.g. http://127.0.0.1:1234/v1).", 0
     return "", f"Unsupported provider: {provider_spec}", 0

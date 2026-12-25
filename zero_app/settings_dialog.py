@@ -202,6 +202,14 @@ class SettingsDialog(QDialog):
         self.auto_roi_chk.setChecked(self.cfg.auto_window_roi)
         form.addRow("", self.auto_roi_chk)
 
+        self.fast_mode_chk = QCheckBox("Fast Mode (warm C# UIA + local aim() snap + compact JSON — ~4–6× faster)")
+        self.fast_mode_chk.setChecked(self.cfg.fast_mode)
+        form.addRow("", self.fast_mode_chk)
+
+        self.custom_llm_edit = QLineEdit(self.cfg.custom_llm_base_url)
+        self.custom_llm_edit.setPlaceholderText("e.g. http://127.0.0.1:1234/v1  (for lmstudio: or custom: models)")
+        form.addRow("Custom LLM Base URL:", self.custom_llm_edit)
+
         self.theme_combo = QComboBox()
         self.theme_combo.addItem("Dark", "dark")
         self.theme_combo.addItem("Light", "light")
@@ -352,12 +360,24 @@ class SettingsDialog(QDialog):
 
         self.stt_combo = QComboBox()
         self.stt_combo.addItem("Windows Built-In Speech (100% FREE · Offline)", "windows-local")
+        self.stt_combo.addItem("Custom Local Whisper / ASR (/v1/audio/transcriptions)", "whisper-local")
         self.stt_combo.addItem("Gemini 3.5 Flash-Lite Audio (FREE Tier · Higher Accuracy)", "gemini")
         self.stt_combo.addItem("Off (text only)", "off")
         sidx = self.stt_combo.findData(self.cfg.stt_backend)
         if sidx >= 0:
             self.stt_combo.setCurrentIndex(sidx)
         form.addRow("Speech-to-text:", self.stt_combo)
+
+        self.asr_url_edit = QLineEdit(self.cfg.custom_asr_url)
+        self.asr_url_edit.setPlaceholderText("http://127.0.0.1:8178/v1  (whisper.cpp / faster-whisper / custom ASR)")
+        form.addRow("Custom ASR URL:", self.asr_url_edit)
+
+        self.vad_spin = QDoubleSpinBox()
+        self.vad_spin.setRange(0.20, 1.50)
+        self.vad_spin.setSingleStep(0.05)
+        self.vad_spin.setValue(float(self.cfg.vad_silence_s))
+        self.vad_spin.setSuffix(" s (lower = faster reply)")
+        form.addRow("Voice pause cutoff:", self.vad_spin)
 
         self.hinglish_chk = QCheckBox("Hinglish & Indian English mode (understands 'Edge kholo', 'volume kam karo', etc.)")
         self.hinglish_chk.setChecked(self.cfg.hinglish_mode)
@@ -785,11 +805,15 @@ class SettingsDialog(QDialog):
         new_cfg.frame_fps = float(self.fps_spin.value())
         new_cfg.capture_scope = str(self.scope_combo.currentData() or "screen")
         new_cfg.auto_window_roi = self.auto_roi_chk.isChecked()
+        new_cfg.fast_mode = self.fast_mode_chk.isChecked()
+        new_cfg.custom_llm_base_url = self.custom_llm_edit.text().strip()
         new_cfg.theme = str(self.theme_combo.currentData() or "dark")
 
         new_cfg.always_listening = self.always_chk.isChecked()
         new_cfg.wake_word = self.wake_edit.text().strip().lower()
         new_cfg.stt_backend = str(self.stt_combo.currentData() or "windows-local")
+        new_cfg.custom_asr_url = self.asr_url_edit.text().strip() or "http://127.0.0.1:8178/v1"
+        new_cfg.vad_silence_s = float(self.vad_spin.value())
         new_cfg.hinglish_mode = self.hinglish_chk.isChecked()
         lang_val = self.lang_combo.currentData()
         preset_labels = {

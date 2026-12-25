@@ -130,13 +130,33 @@ MODEL_PRESETS: list[dict[str, Any]] = [
     },
     {
         "id": "ollama:qwen2.5vl:7b",
-        "label": "Ollama Local (qwen2.5vl:7b · Needs Strong GPU/RAM)",
+        "label": "Ollama Local (qwen2.5vl:7b · 127.0.0.1:11434)",
         "vendor": "ollama",
         "env_var": "",
         "free": True,
         "rpm": 999,
         "rpd": 99999,
-        "notes": "100% private & offline, but too slow on i5-5300U / 8 GB RAM.",
+        "notes": "100% private & offline via Ollama API.",
+    },
+    {
+        "id": "lmstudio:local-model",
+        "label": "LM Studio Local (OpenAI-compat · 127.0.0.1:1234/v1)",
+        "vendor": "lmstudio",
+        "env_var": "",
+        "free": True,
+        "rpm": 999,
+        "rpd": 99999,
+        "notes": "Works out of the box with LM Studio local server (no API key required).",
+    },
+    {
+        "id": "custom:local-model",
+        "label": "Custom OpenAI-Compatible API (vLLM / llama.cpp / custom URL)",
+        "vendor": "custom",
+        "env_var": "CUSTOM_API_KEY",
+        "free": True,
+        "rpm": 999,
+        "rpd": 99999,
+        "notes": "Set Custom LLM Base URL in Settings → Models & $0.",
     },
     {
         "id": "openrouter:anthropic/claude-haiku-5.5",
@@ -177,6 +197,8 @@ VENDOR_ENV_MAP: dict[str, str] = {
     "openai": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
     "deepseek": "DEEPSEEK_API_KEY",
+    "custom": "CUSTOM_API_KEY",
+    "lmstudio": "",
     "ollama": "",
     "fake": "",
 }
@@ -188,6 +210,8 @@ VENDOR_DISPLAY_NAMES: dict[str, str] = {
     "openai": "OpenAI",
     "anthropic": "Anthropic",
     "deepseek": "DeepSeek",
+    "custom": "Custom OpenAI-Compat",
+    "lmstudio": "LM Studio (Local)",
     "ollama": "Ollama (Local)",
     "fake": "Offline Demo",
 }
@@ -209,7 +233,7 @@ def split_provider(spec: str) -> tuple[str, str]:
 
 def is_free_model_spec(spec: str) -> bool:
     vendor, model = split_provider(spec)
-    if vendor in ("fake", "ollama", "lmstudio", "vllm", "local", "nvidia"):
+    if vendor in ("fake", "ollama", "lmstudio", "vllm", "local", "nvidia", "custom"):
         return True
     if vendor == "openrouter" and (model == "openrouter/free" or model.endswith(":free")):
         return True
@@ -233,10 +257,13 @@ class AppConfig:
     # Model & $0 guard
     provider: str = "fake:demo"
     fallback_provider: str = "openrouter:openrouter/free"
+    custom_llm_base_url: str = ""  # OpenAI-compat URL for LM Studio / vLLM / llama.cpp (e.g. http://127.0.0.1:1234/v1)
     decider: str = "local"
     strictly_free_mode: bool = True
     auto_fallback_on_429: bool = True
     key_rotation_mode: str = "failover"  # failover | round-robin
+    fast_mode: bool = True  # jiwa-style warm C# UIA + aim() snapping + compact JSON + no redundant zoom/OCR
+    zoom_refine_fallback: bool = False  # Only make 2nd HTTP 3x zoom call when explicitly enabled
 
     # Mode & target
     mode: str = "drive"  # dry-run | background | drive | guide
@@ -268,8 +295,10 @@ class AppConfig:
     # Voice & Audio
     always_listening: bool = False
     wake_word: str = ""  # Optional; empty = act on every spoken command
-    stt_backend: str = "windows-local"  # windows-local | gemini | off
-    stt_language: str = "en-IN"  # en-IN / hinglish / en-US / hi-IN
+    stt_backend: str = "windows-local"  # windows-local | whisper-local | gemini | off
+    custom_asr_url: str = "http://127.0.0.1:8178/v1"  # OpenAI-compat /audio/transcriptions server for any language
+    vad_silence_s: float = 0.42  # Faster jiwa/rag_voice_ai_agent-style turn cutoff (was 0.70s)
+    stt_language: str = "en-IN"  # en-IN / hinglish / en-US / hi-IN / any ISO code
     hinglish_mode: bool = True  # Understand Indian English & code-mixed Hinglish commands
     speak_replies: bool = False
     use_neural_tts: bool = True  # Free Microsoft Edge neural voices (SAPI fallback)

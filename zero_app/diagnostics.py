@@ -72,9 +72,13 @@ def run_diagnostics(
     from .assistant_tools import system_health_summary
     from .local_stt_status import whisper_local_available
     rows.append({
-        "name": "Local Whisper Server (Optional)",
-        "ok": whisper_local_available(),
-        "detail": "Running on 127.0.0.1:8178" if whisper_local_available() else "Not running (using Gemini / Windows STT)",
+        "name": "Custom Local ASR / Whisper",
+        "ok": whisper_local_available(cfg.custom_asr_url),
+        "detail": (
+            f"Online at {cfg.custom_asr_url}"
+            if whisper_local_available(cfg.custom_asr_url)
+            else f"Standby ({cfg.custom_asr_url} — using {cfg.stt_backend})"
+        ),
     })
     rows.append({
         "name": "System Power & RAM",

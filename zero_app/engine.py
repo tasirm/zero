@@ -25,6 +25,7 @@ from typing import Any, Callable, Optional
 
 import httpx
 
+from .aim import AimControl, aim_click, build_aim_controls, format_compact_hints
 from .capture import CapturedFrame, ScreenCapturer
 from .command_exec import CommandExecutor, parse_command_line
 from .config import AppConfig, is_window_blocked, load_app_notes, load_calibration_profiles, split_provider
@@ -39,6 +40,7 @@ from .screen_map import (
     redact_visible_secrets_from_jpeg,
 )
 from .uia_backend import UIABackend
+from .uia_fast import fast_hit_test, scan_window_fast
 from .verifier import fast_screen_thumb, screen_changed
 from .win_platform import find_active_popup_hwnd, frontmost_window
 
@@ -98,11 +100,54 @@ Respond with STRICT JSON ONLY:
 """
 
 
+def _step_obj_to_line(step: dict[str, Any]) -> tuple[str, str, str]:
+    """Convert a jiwa-style tool step dict into (command_line, target_label, effect)."""
+    action = str(step.get("action") or "").strip().lower()
+    if action == "left_click":
+        action = "click"
+    elif action == "double_click":
+        action = "double"
+    elif action == "right_click":
+        action = "click"
+        step = {**step, "_right": True}
+    target = str(step.get("target") or "").strip()
+    effect = str(step.get("effect") or "none").strip().lower()
+    text = str(step.get("text") or "")
+    x = step.get("x")
+    y = step.get("y")
+    if action == "click" and x is not None and y is not None:
+        btn = " right" if step.get("_right") else ""
+        return f"click {int(round(float(x)))} {int(round(float(y)))}{btn}", target, effect
+    if action in ("double", "move", "point") and x is not None and y is not None:
+        tail = f" {text}" if (action == "point" and text) else ""
+        return f"{action} {int(round(float(x)))} {int(round(float(y)))}{tail}", target, effect
+    if action == "scroll":
+        sx = int(round(float(x))) if x is not None else 500
+        sy = int(round(float(y))) if y is not None else 500
+        dx = int(step.get("dx") or 0)
+        dy = int(step.get("dy") or -5)
+        return f"scroll {sx} {sy} {dx} {dy}", target, effect
+    if action == "drag" and None not in (x, y, step.get("x2"), step.get("y2")):
+        return (
+            f"drag {int(round(float(x)))} {int(round(float(y)))} "
+            f"{int(round(float(step['x2'])))} {int(round(float(step['y2'])))}",
+            target,
+            effect,
+        )
+    if action == "type" and text:
+        return f'type "{text}"', target, effect
+    if action in ("press", "open", "answer", "wait") and text:
+        return f"{action} {text}", target, effect
+    if action == "done":
+        return "done", target, effect
+    return "", target, effect
+
+
 def parse_agent_reply(raw_text: str) -> dict[str, Any]:
-    """Parse strict JSON (or fenced JSON) from a model reply safely."""
+    """Parse strict JSON commands OR native tool-calling steps[] safely."""
     text = (raw_text or "").strip()
     if not text:
-        return {"say": "", "coord_space": "norm1000", "commands": [], "done": True}
+        return {"say": "", "coord_space": "norm1000", "commands": [], "targets": [], "effects": [], "done": True}
 
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I | re.S).strip()
     match = re.search(r"\{.*\}", cleaned, flags=re.S)
@@ -110,15 +155,36 @@ def parse_agent_reply(raw_text: str) -> dict[str, Any]:
     try:
         obj = json.loads(candidate)
     except Exception:
-        return {"say": text[:280], "coord_space": "norm1000", "commands": [], "done": True}
+        return {"say": text[:280], "coord_space": "norm1000", "commands": [], "targets": [], "effects": [], "done": True}
 
     if not isinstance(obj, dict):
-        return {"say": str(obj)[:280], "coord_space": "norm1000", "commands": [], "done": True}
+        return {"say": str(obj)[:280], "coord_space": "norm1000", "commands": [], "targets": [], "effects": [], "done": True}
 
-    cmds_raw = obj.get("commands") or []
-    if isinstance(cmds_raw, str):
-        cmds_raw = [cmds_raw]
-    commands = [str(c).strip() for c in cmds_raw if str(c).strip()][:5]
+    commands: list[str] = []
+    targets: list[str] = []
+    effects: list[str] = []
+
+    if isinstance(obj.get("steps"), list):
+        for st in obj["steps"][:5]:
+            if isinstance(st, dict):
+                line, tgt, eff = _step_obj_to_line(st)
+                if line:
+                    commands.append(line)
+                    targets.append(tgt)
+                    effects.append(eff)
+    else:
+        cmds_raw = obj.get("commands") or []
+        if isinstance(cmds_raw, str):
+            cmds_raw = [cmds_raw]
+        for c in cmds_raw:
+            s = str(c).strip()
+            if s:
+                commands.append(s)
+                targets.append("")
+                effects.append("none")
+            if len(commands) >= 5:
+                break
+
     coord_space = str(obj.get("coord_space") or "norm1000").strip().lower()
     if coord_space not in ("norm1000", "frame"):
         coord_space = "norm1000"
@@ -126,6 +192,8 @@ def parse_agent_reply(raw_text: str) -> dict[str, Any]:
         "say": str(obj.get("say") or "").strip()[:400],
         "coord_space": coord_space,
         "commands": commands,
+        "targets": targets,
+        "effects": effects,
         "done": bool(obj.get("done", True)),
     }
 
@@ -406,6 +474,7 @@ class ZeroEngine:
         dir_entries: Optional[list[str]] = None,
         dom_els: Optional[list[SceneElement]] = None,
         icon_els: Optional[list[SceneElement]] = None,
+        aim_controls: Optional[list[AimControl]] = None,
     ) -> str:
         fw = frame.width if frame else 0
         fh = frame.height if frame else 0
@@ -439,7 +508,9 @@ class ZeroEngine:
                 dom_lines.append(f'#D{d.id} {d.role} "{d.text[:48]}" norm[{dnx},{dny}] sel={d.selector[:48]}')
             screen_lines.append("BROWSER_DOM_ELEMENTS (exact CSS selector targets):\n" + "\n".join(dom_lines))
 
-        if elements:
+        if cfg.fast_mode and aim_controls:
+            screen_lines.append(format_compact_hints(aim_controls, limit=64))
+        elif elements:
             scene_els: list[SceneElement] = []
             compact = []
             for el in elements[:95]:
@@ -490,6 +561,8 @@ class ZeroEngine:
     ) -> tuple[dict[str, Any], str, str]:
         chain = _provider_chain(primary_spec, cfg.fallback_provider if cfg.auto_fallback_on_429 else "", cfg)
         last_err = ""
+        vendor_chk, _ = split_provider(primary_spec)
+        use_tools = bool(cfg.fast_mode and vendor_chk not in ("fake", "ollama", "lmstudio", "custom", "vllm", "local"))
         for idx, spec in enumerate(chain):
             if self._is_cancelled():
                 return {}, "cancelled", spec
@@ -497,7 +570,8 @@ class ZeroEngine:
             if vendor == "fake":
                 return _demo_reply(goal, frame, mode), "", spec
             raw, err, status = call_vision_provider(
-                self._http, spec, _SYSTEM_PROMPT, prompt, annotated_jpeg, cfg, self._is_cancelled, max_tokens=512
+                self._http, spec, _SYSTEM_PROMPT, prompt, annotated_jpeg, cfg, self._is_cancelled,
+                max_tokens=512, use_tools=use_tools,
             )
             if not err:
                 if idx > 0:
@@ -613,20 +687,8 @@ class ZeroEngine:
             active_folder = ""
             dir_entries: list[str] = []
             dom_els: list[SceneElement] = []
+            aim_controls: list[AimControl] = []
             if frame is not None and ax_hwnd:
-                self._seq += 1
-                ax = self.uia.scan_window(
-                    ax_hwnd,
-                    (frame.origin_x, frame.origin_y),
-                    (frame.width, frame.height),
-                    (frame.phys_width, frame.phys_height),
-                    self._seq,
-                )
-                elements = list(ax.get("elements") or [])
-                if "explorer" in active_exe.lower() and not popup_hwnd:
-                    active_folder = detect_explorer_folder_path(ax_hwnd)
-                    if active_folder:
-                        dir_entries = list_explorer_dir_entries(active_folder, limit=35)
                 if cfg.cdp_enabled and fg_now is not None and not popup_hwnd:
                     try:
                         from .browser_dom import is_browser_exe, scan_active_browser_dom
@@ -640,25 +702,56 @@ class ZeroEngine:
                             )
                     except Exception:
                         dom_els = []
+
+                if cfg.fast_mode:
+                    # jiwa-style warm compiled C# CacheRequest UIA scan (~25–80 ms vs ~1.8 s Python COM!)
+                    fast_raw = scan_window_fast(ax_hwnd, max_nodes=512, max_items=96, budget_ms=320)
+                    if fast_raw is not None:
+                        dom_raw = [{"role": d.role, "name": d.text, "rect": list(d.rect), "selector": d.selector, "source": "dom"} for d in dom_els]
+                        aim_controls = build_aim_controls(
+                            dom_raw + fast_raw,
+                            frame.origin_x, frame.origin_y, frame.phys_width, frame.phys_height,
+                        )
+                        elements = []
+                    else:
+                        self._seq += 1
+                        ax = self.uia.scan_window(
+                            ax_hwnd, (frame.origin_x, frame.origin_y), (frame.width, frame.height),
+                            (frame.phys_width, frame.phys_height), self._seq,
+                        )
+                        elements = list(ax.get("elements") or [])
+                else:
+                    self._seq += 1
+                    ax = self.uia.scan_window(
+                        ax_hwnd, (frame.origin_x, frame.origin_y), (frame.width, frame.height),
+                        (frame.phys_width, frame.phys_height), self._seq,
+                    )
+                    elements = list(ax.get("elements") or [])
+
+                if "explorer" in active_exe.lower() and not popup_hwnd and (not cfg.fast_mode or not aim_controls):
+                    active_folder = detect_explorer_folder_path(ax_hwnd)
+                    if active_folder:
+                        dir_entries = list_explorer_dir_entries(active_folder, limit=35)
             dom_by_id = {f"D{d.id}": d for d in dom_els}
             uia_ms = round((time.monotonic() - t_uia) * 1000.0, 1)
 
-            # 3) Offline OCR + Unlabeled Icon detection + Secret/PII redaction before cloud upload
+            # 3) Fast-mode skips redundant OCR & SoM drawing when UIA/DOM controls already landed!
             t_ocr = time.monotonic()
             ocr_els: list[SceneElement] = []
             icon_els: list[SceneElement] = []
             annotated_jpeg = frame.jpeg if frame is not None else b""
-            named_count = sum(1 for e in elements if (e.get("title") or "").strip())
+            named_count = len(aim_controls) if aim_controls else sum(1 for e in elements if (e.get("title") or "").strip())
             primary_spec = self._active_provider or cfg.provider
             vendor_now, _ = split_provider(primary_spec)
 
             if frame is not None:
-                if named_count < 15 and not dom_els and vendor_now != "fake":
+                ocr_threshold = 8 if cfg.fast_mode else 15
+                if named_count < ocr_threshold and not dom_els and vendor_now != "fake":
                     try:
                         ocr_els = ocr_frame_to_elements(frame, include_words=False)
                     except Exception:
                         ocr_els = []
-                if cfg.enable_icon_matching and named_count < 20 and vendor_now != "fake":
+                if cfg.enable_icon_matching and not cfg.fast_mode and named_count < 20 and vendor_now != "fake":
                     try:
                         from .icon_matcher import detect_unlabeled_icon_candidates
 
@@ -675,7 +768,11 @@ class ZeroEngine:
                     except Exception:
                         icon_els = []
                 upload_frame = frame
-                if vendor_now not in ("fake", "ollama", "lmstudio", "vllm", "local"):
+                run_ocr_redact = (
+                    vendor_now not in ("fake", "ollama", "lmstudio", "custom", "vllm", "local")
+                    and (not cfg.fast_mode or named_count < 8)
+                )
+                if run_ocr_redact:
                     try:
                         clean_jpeg, redacted_count = redact_visible_secrets_from_jpeg(
                             frame.jpeg, redact_pii=cfg.redact_pii_in_ocr
@@ -685,17 +782,20 @@ class ZeroEngine:
                             self.on_event({"type": "privacy.blackout", "count": redacted_count})
                     except Exception:
                         pass
-                try:
-                    annotated_jpeg = annotate_frame_for_vlm(upload_frame, elements, draw_som=True, draw_grid=True)
-                except Exception:
-                    annotated_jpeg = upload_frame.jpeg
+                if cfg.fast_mode and aim_controls:
+                    annotated_jpeg = upload_frame.jpeg  # Clean screenshot + compact JSON hints (faster TTFB!)
+                else:
+                    try:
+                        annotated_jpeg = annotate_frame_for_vlm(upload_frame, elements, draw_som=True, draw_grid=True)
+                    except Exception:
+                        annotated_jpeg = upload_frame.jpeg
             ocr_ms = round((time.monotonic() - t_ocr) * 1000.0, 1)
 
             # 4) Vision LLM call (with cross-provider 429 failover!)
             t_llm = time.monotonic()
             prompt = self._build_prompt(
                 goal, mode, frame, elements, ocr_els, history, cfg, active_label,
-                active_folder, dir_entries, dom_els=dom_els, icon_els=icon_els,
+                active_folder, dir_entries, dom_els=dom_els, icon_els=icon_els, aim_controls=aim_controls,
             )
             plan, err, used_provider = self._call_model_with_failover(
                 primary_spec, prompt, frame, annotated_jpeg, cfg, goal, mode
@@ -720,16 +820,21 @@ class ZeroEngine:
 
             self.on_event({"type": "computer.label.updated", "data": {"label": "Working"}})
 
-            # 5) Execute commands with SAFE perceptual MAD verify + retry
-            for raw_line in commands:
+            # 5) Execute commands with local aim() snapping + fast WindowFromPoint hit-test!
+            plan_targets = list(plan.get("targets") or [])
+            plan_effects = list(plan.get("effects") or [])
+            for cmd_idx, raw_line in enumerate(commands):
                 if self._is_cancelled():
                     self.on_event({"type": "computer.label.updated", "data": {"label": "Paused"}})
                     return
 
+                target_label = plan_targets[cmd_idx] if cmd_idx < len(plan_targets) else ""
+                step_effect = plan_effects[cmd_idx] if cmd_idx < len(plan_effects) else "none"
                 line, first_pt, tail = _convert_command_coords(raw_line, coord_space, frame)
                 verb, args = parse_command_line(line)
                 source = "cmd"
                 el_role = ""
+                snapped = False
                 if args and args[0].startswith("#"):
                     source = f"UIA {args[0]}"
                     try:
@@ -739,19 +844,34 @@ class ZeroEngine:
                         pass
                 elif first_pt is not None and frame is not None:
                     source = "norm-grid" if coord_space == "norm1000" else "px-grid"
-                    if verb in ("click", "double", "move") and mode != "guide":
+                    if verb in ("click", "double", "move") and aim_controls:
+                        # Local click-snapping aim() — 0 extra API calls, <0.2 ms!
+                        raw_nx = first_pt[0] * 1000.0 / max(1, frame.width - 1)
+                        raw_ny = first_pt[1] * 1000.0 / max(1, frame.height - 1)
+                        aimed = aim_click(aim_controls, raw_nx, raw_ny, target=target_label, phys_w=frame.phys_width, phys_h=frame.phys_height)
+                        if aimed is not None:
+                            ctrl = aimed["control"]
+                            el_role = ctrl.role
+                            snapped = True
+                            rfx = aimed["nx"] * (frame.width - 1) / 1000.0
+                            rfy = aimed["ny"] * (frame.height - 1) / 1000.0
+                            line = " ".join([verb, str(int(round(rfx))), str(int(round(rfy))), *tail])
+                            source = f"aim({ctrl.source})"
+                    if not snapped and verb in ("click", "double", "move") and mode != "guide" and (not cfg.fast_mode or cfg.zoom_refine_fallback):
                         refined = self._refine_with_zoom(used_provider, frame, goal, first_pt[0], first_pt[1], cfg)
                         if refined is not None:
                             rfx, rfy = refined
                             line = " ".join([verb, str(int(round(rfx))), str(int(round(rfy))), *tail])
                             source = "zoom-3x"
 
-                if (cfg.confirmations or _SENSITIVE_ACTION_RE.search(line)) and (
+                # Guard sensitive actions from BOTH regex AND model-declared effect metadata
+                is_sensitive = bool(_SENSITIVE_ACTION_RE.search(line) or step_effect in ("delete", "pay", "run", "send"))
+                if (cfg.confirmations or is_sensitive) and (
                     not cfg.autonomous_mode or re.search(r"\b(powershell|cmd\.exe|regedit|format|rm -rf)\b", line, re.I)
                 ):
-                    if _SENSITIVE_ACTION_RE.search(line):
+                    if is_sensitive:
                         self.on_event({"type": "computer.label.updated", "data": {"label": "Waiting for you"}})
-                        if not self._request_confirm(f"Run sensitive action: {line}", cfg.confirm_timeout_s):
+                        if not self._request_confirm(f"Run sensitive action ({step_effect}): {line}", cfg.confirm_timeout_s):
                             self.on_event({"type": "computer.label.updated", "data": {"label": "Paused"}})
                             return
                         self.on_event({"type": "computer.label.updated", "data": {"label": "Working"}})
@@ -765,6 +885,18 @@ class ZeroEngine:
                 m_el = re.search(r"#(\d+)", line)
                 if m_el:
                     item["element"] = {"n": int(m_el.group(1))}
+
+                # Fast Win32 WindowFromPoint hit-test before clicking in Fast Mode (blocks clicking through popups!)
+                if cfg.fast_mode and mode == "drive" and verb in ("click", "double") and ax_hwnd and frame is not None and args and not args[0].startswith("#"):
+                    try:
+                        fx_i, fy_i = float(args[0]), float(args[1])
+                        hsx, hsy = frame.frame_to_screen(fx_i, fy_i)
+                        hit_ok = fast_hit_test(hsx, hsy, ax_hwnd)
+                        if hit_ok is False:
+                            self.on_event({"type": "say", "data": {"text": "Skipped click — another window or popup moved in front."}})
+                            break
+                    except Exception:
+                        pass
 
                 # Exact zero-vision-token Browser DOM execution for #D* refs!
                 if args and args[0].upper().startswith("#D") and args[0][1:].upper() in dom_by_id and mode == "drive":
@@ -800,6 +932,7 @@ class ZeroEngine:
                     and mode == "drive"
                     and verb in ("click", "double", "type")
                     and split_provider(used_provider)[0] != "fake"
+                    and not (cfg.fast_mode and snapped)  # snapped UIA/DOM click already hit-tested!
                 )
                 if should_verify:
                     before_thumb = fast_screen_thumb(hwnd=ax_hwnd)

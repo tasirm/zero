@@ -35,15 +35,18 @@ class GeminiLiveSession:
         on_text: Callable[[str], None],
         on_state: Callable[[bool, str], None],
         model: str = LIVE_MODELS[0],
+        on_tool_calls: Optional[Callable[[list[dict]], list[dict]]] = None,
     ) -> None:
         self.capturer = capturer
         self.on_text = on_text
         self.on_state = on_state
+        self.on_tool_calls = on_tool_calls
         self.model = model
         self._running = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
         self._ws = None
+        self._resume_handle: str = ""
 
     @property
     def is_running(self) -> bool:
@@ -120,26 +123,62 @@ class GeminiLiveSession:
             loop.close()
             self._loop = None
 
+    def build_setup_payload(self, resume_handle: str = "") -> dict:
+        """jiwa-style Gemini Live setup: sessionResumption + slidingWindow + 450ms VAD + NON_BLOCKING tool."""
+        setup_cfg: dict = {
+            "model": self.model,
+            "generationConfig": {"responseModalities": ["TEXT"]},
+            "systemInstruction": {
+                "parts": [{
+                    "text": (
+                        "You are Zero, a fast concise Windows desktop assistant watching the user's screen. "
+                        "Understand Indian English and code-mixed Hinglish (Hindi+English) naturally. "
+                        "Call the desktop tool directly without narration and wait for the fresh post-action frame. "
+                        "Reply briefly and clearly in the user's style (English or simple Hinglish)."
+                    )
+                }]
+            },
+            "realtimeInputConfig": {
+                "automaticActivityDetection": {"silenceDurationMs": 450},
+            },
+            "contextWindowCompression": {"slidingWindow": {}},
+            "sessionResumption": {"handle": resume_handle} if resume_handle else {},
+        }
+        if self.on_tool_calls is not None:
+            from .providers import DESKTOP_TOOL_SCHEMA
+
+            setup_cfg["tools"] = [{
+                "functionDeclarations": [{
+                    "name": "desktop",
+                    "description": "Execute 1-5 ordered desktop actions with optional 'target' label.",
+                    "parameters": DESKTOP_TOOL_SCHEMA,
+                    "behavior": "NON_BLOCKING",
+                }]
+            }]
+        return {"setup": setup_cfg}
+
+    def send_tool_response(self, responses: list[dict], fresh_jpeg: bytes = b"") -> None:
+        """Send toolResponse with the fresh post-action screenshot attached inline (prevents stale frames!)."""
+        if not self._running or not self._loop or not self._ws or not responses:
+            return
+        if fresh_jpeg:
+            responses[-1]["parts"] = [{
+                "inlineData": {
+                    "mimeType": "image/jpeg",
+                    "data": base64.b64encode(fresh_jpeg).decode("ascii"),
+                }
+            }]
+        payload = {"toolResponse": {"functionResponses": responses}}
+        try:
+            asyncio.run_coroutine_threadsafe(self._ws.send(json.dumps(payload)), self._loop)
+        except Exception:
+            pass
+
     async def _session(self, key_id: str, api_key: str) -> None:
         url = f"{LIVE_WS_BASE}?key={api_key}"
         async with websockets.connect(url, open_timeout=10, max_size=4 << 20) as ws:
             self._ws = ws
-            setup = {
-                "setup": {
-                    "model": self.model,
-                    "generationConfig": {"responseModalities": ["TEXT"]},
-                    "systemInstruction": {
-                        "parts": [{
-                            "text": (
-                                "You are Zero, a fast concise Windows desktop assistant watching the user's screen. "
-                                "Understand Indian English and code-mixed Hinglish (Hindi+English) naturally. "
-                                "Reply briefly and clearly in the user's style (English or simple Hinglish)."
-                            )
-                        }]
-                    },
-                }
-            }
-            await ws.send(json.dumps(setup))
+            await ws.send(json.dumps(self.build_setup_payload(self._resume_handle)))
             self.on_state(True, f"Live connected ({self.model.split('/')[-1]})")
             if key_id != "env":
                 key_pool.record_success("gemini", key_id)
@@ -156,7 +195,7 @@ class GeminiLiveSession:
                                 }]
                             }
                         }))
-                    await asyncio.sleep(1.5)
+                    await asyncio.sleep(1.0)
 
             pump = asyncio.create_task(_frame_pump())
             try:
@@ -167,6 +206,15 @@ class GeminiLiveSession:
                         data = json.loads(raw)
                     except Exception:
                         continue
+                    res_upd = data.get("sessionResumptionUpdate") or {}
+                    if res_upd.get("newHandle"):
+                        self._resume_handle = str(res_upd["newHandle"])
+                    tcall = data.get("toolCall") or {}
+                    fcs = tcall.get("functionCalls") or []
+                    if fcs and self.on_tool_calls is not None:
+                        resps = await asyncio.to_thread(self.on_tool_calls, fcs)
+                        fresh = await asyncio.to_thread(self.capturer.grab, "screen", "", 960, 68, True, True)
+                        self.send_tool_response(resps, fresh.jpeg if fresh is not None else b"")
                     sc = data.get("serverContent") or {}
                     mt = sc.get("modelTurn") or {}
                     for part in mt.get("parts") or []:

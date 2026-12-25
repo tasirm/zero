@@ -51,6 +51,7 @@ from .settings_dialog import SettingsDialog
 from .smart_actions import pick_model_profile, try_smart_local_action
 from .theme import build_qss, make_app_icon
 from .uia_backend import UIABackend
+from .uia_fast import prepare_fast_uia, shutdown_fast_uia
 from .verifier import ActionTimeline, fast_screen_hash, screen_changed
 from .voice import AlwaysListener, MicRecorder, transcribe_wav_gemini, transcribe_wav_windows_local, warm_stt_connection
 from .win_platform import (
@@ -102,7 +103,7 @@ class ZeroController:
         self.mic = MicRecorder()
         self.always_listener = AlwaysListener(
             on_utterance=lambda wav: self.bridge.always_utterance.emit(wav),
-            silence_s=0.70,
+            silence_s=max(0.20, float(self.cfg.vad_silence_s)),
         )
         warm_stt_connection(enabled=(self.cfg.stt_backend == "gemini"))
         self.tts = NeuralTTS(voice=self.cfg.neural_voice)
@@ -336,6 +337,7 @@ class ZeroController:
         self.drive.release_all()
         self.brain.stop()
         shutdown_ocr_worker()
+        shutdown_fast_uia()
         self.screen_map_overlay.close()
         self.overlay.close()
         self.confirm_pill.close()
@@ -491,8 +493,9 @@ class ZeroController:
 
         def _worker():
             try:
-                if whisper_local_available():
-                    txt, err = transcribe_wav_whisper_local(wav_bytes, self.cfg.stt_language)
+                asr_url = self.cfg.custom_asr_url
+                if self.cfg.stt_backend == "whisper-local" or whisper_local_available(asr_url):
+                    txt, err = transcribe_wav_whisper_local(wav_bytes, self.cfg.stt_language, base_url=asr_url)
                 elif self.cfg.stt_backend == "gemini":
                     txt, err = transcribe_wav_gemini(
                         wav_bytes,
@@ -1282,7 +1285,14 @@ class ZeroController:
             return
         self.tts.stop()
         self.always_listener.set_muted(True)
-        ok, err = self.mic.start(auto_stop_cb=lambda: self.bridge.mic_auto_stop.emit(), silence_s=0.70, max_duration_s=15.0)
+        # jiwa pattern: warm-compile C# UIA worker DURING speech so it's ready with 0 ms wait!
+        if self.cfg.fast_mode:
+            prepare_fast_uia()
+        ok, err = self.mic.start(
+            auto_stop_cb=lambda: self.bridge.mic_auto_stop.emit(),
+            silence_s=max(0.20, float(self.cfg.vad_silence_s)),
+            max_duration_s=15.0,
+        )
         if not ok:
             self.always_listener.set_muted(False)
             self.popover.add_step(f"🎤 {err}", "#F05665")
@@ -1304,7 +1314,10 @@ class ZeroController:
         self.overlay.set_state("thinking", "Transcribing...")
 
         def _worker():
-            if self.cfg.stt_backend == "gemini":
+            asr_url = self.cfg.custom_asr_url
+            if self.cfg.stt_backend == "whisper-local" or whisper_local_available(asr_url):
+                txt, err = transcribe_wav_whisper_local(wav, self.cfg.stt_language, base_url=asr_url)
+            elif self.cfg.stt_backend == "gemini":
                 txt, err = transcribe_wav_gemini(
                     wav,
                     self.cfg.stt_language,

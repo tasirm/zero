@@ -430,6 +430,9 @@ def minimize_all_windows(exclude_pid: int | None = None, wait_s: float = 0.45) -
     """Minimize all visible windows cleanly (never toggles back open like Win+D)."""
     if sys.platform != "win32" or user32 is None:
         return False
+    # Fast path: desktop already visible -> skip COM MinimizeAll + DWM sleep!
+    if is_desktop_foreground():
+        return True
     minimized_any = False
     try:
         import pythoncom  # type: ignore

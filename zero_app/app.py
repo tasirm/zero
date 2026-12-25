@@ -283,12 +283,14 @@ class ZeroController:
         self._ui_timer.timeout.connect(self._periodic_tick)
         self._ui_timer.start()
 
-        # Show popover immediately & start brain (+ prewarm UIA daemon so command #1 isn't 3.8s!)
+        # Show popover immediately & start brain (+ prewarm UIA & OCR daemons so command #1 isn't 2.5–3.8s!)
         self.popover.show_near_tray()
         try:
+            from .screen_map import prewarm_ocr_worker
             from .uia_fast import prepare_fast_uia
 
             prepare_fast_uia()
+            prewarm_ocr_worker()
         except Exception:
             pass
         if self.cfg.auto_start_brain:
@@ -882,6 +884,81 @@ class ZeroController:
             append_history({"mode": self.cfg.mode, "line": "press ctrl+t", "text": text, "latency_ms": lat_ms, "source": "local-tab", "status": "ok"})
             return
 
+        # 0.8976) DIRECT DOMAIN SEARCH ("search facebook.com", "search github.com for fastapi") — 0 API!
+        if intent and intent.kind == "search_domain" and self.cfg.mode in ("drive", "background"):
+            import urllib.parse
+            import webbrowser
+
+            dom = str(intent.args.get("domain") or "").strip()
+            sq = str(intent.args.get("query") or "").strip()
+            base_u = dom if dom.lower().startswith(("http://", "https://")) else f"https://{dom}"
+            if sq:
+                q_enc = urllib.parse.quote_plus(sq)
+                target_url = f"https://www.google.com/search?q={urllib.parse.quote_plus(f'site:{dom} {sq}')}" if "youtube" not in dom.lower() else f"https://www.youtube.com/results?search_query={q_enc}"
+            else:
+                target_url = base_u
+            t0 = time.monotonic()
+            webbrowser.open_new_tab(target_url)
+            lat_ms = (time.monotonic() - t0) * 1000.0
+            self.popover.set_task_title(text)
+            self.popover.add_step(f"⚡ Opened {target_url}  ({lat_ms:.0f} ms · 0 API)", "#34C77B")
+            self.quota.record_request(self._active_provider, instant=True)
+            self._refresh_quota_ui()
+            append_history({"mode": self.cfg.mode, "line": f"Opened {target_url}", "text": text, "latency_ms": lat_ms, "source": "local-url", "status": "ok"})
+            return
+
+        # 0.8977) FAST LOCAL WINDOW CLOSE ("close recycle bin", "close chrome", "close window") — 0 API!
+        if intent and intent.kind == "close_window" and self.cfg.mode in ("drive", "background"):
+            import ctypes
+
+            t0 = time.monotonic()
+            target_w = str(intent.args.get("target") or "").strip()
+            matched_hwnd = 0
+            matched_label = ""
+            if target_w:
+                hits_w = find_target_windows(target_w)
+                if hits_w:
+                    matched_hwnd = hits_w[0].hwnd
+                    matched_label = hits_w[0].title[:36] or hits_w[0].exe
+            else:
+                fg_c = frontmost_window()
+                if fg_c and fg_c.pid != os.getpid():
+                    matched_hwnd = fg_c.hwnd
+                    matched_label = fg_c.title[:36] or fg_c.exe
+                elif self._last_user_hwnd:
+                    matched_hwnd = self._last_user_hwnd
+                    matched_label = "active window"
+            if matched_hwnd:
+                ctypes.windll.user32.PostMessageW(matched_hwnd, 0x0010, 0, 0)  # WM_CLOSE (never clicks 0,0!)
+                lat_ms = (time.monotonic() - t0) * 1000.0
+                self.popover.set_task_title(text)
+                self.popover.add_step(f"⚡ Closed {matched_label}  ({lat_ms:.0f} ms · 0 API)", "#34C77B")
+                self.quota.record_request(self._active_provider, instant=True)
+                self._refresh_quota_ui()
+                append_history({"mode": self.cfg.mode, "line": f"WM_CLOSE {matched_label}", "text": text, "latency_ms": lat_ms, "source": "local-close", "status": "ok"})
+                return
+
+        # 0.8978) FAST DIALOG BUTTON ("yes", "ok", "cancel", "don't save") when a popup dialog is open — 0 API!
+        if intent and intent.kind == "dialog_button" and self.cfg.mode == "drive":
+            popup_h = find_active_popup_hwnd()
+            if popup_h:
+                btn_lbl = str(intent.args.get("button") or "")
+                hit_b = self.uia.find_element_by_name(popup_h, btn_lbl)
+                if hit_b and hit_b.get("rect"):
+                    t0 = time.monotonic()
+                    bx = (int(hit_b["rect"][0]) + int(hit_b["rect"][2])) // 2
+                    by = (int(hit_b["rect"][1]) + int(hit_b["rect"][3])) // 2
+                    if self.popover.isVisible():
+                        self.popover.hide()
+                        time.sleep(0.02)
+                    self.drive.click(bx, by)
+                    lat_ms = (time.monotonic() - t0) * 1000.0
+                    self.popover.add_step(f"⚡ Clicked dialog '{hit_b['name']}' @ ({bx},{by})  ({lat_ms:.0f} ms · 0 API)", "#34C77B")
+                    self.quota.record_request(self._active_provider, instant=True)
+                    self._refresh_quota_ui()
+                    append_history({"mode": self.cfg.mode, "line": f"click {bx} {by}", "text": text, "latency_ms": lat_ms, "sx": bx, "sy": by, "source": "local-dialog", "status": "ok"})
+                    return
+
         # 0.898) OFFLINE DESKTOP RAG (SQLite FTS5 notes & PDF search with citation cards!)
         if intent and intent.kind == "rag_index":
             raw_p = str(intent.args.get("path") or "").strip()
@@ -1234,7 +1311,11 @@ class ZeroController:
             time.sleep(0.03)
         minimize_all_windows(exclude_pid=os.getpid(), wait_s=0.45)
 
-        icons = self.uia.scan_desktop_icons()
+        from .uia_fast import scan_desktop_icons_fast
+
+        icons = scan_desktop_icons_fast()
+        if icons is None:
+            icons = self.uia.scan_desktop_icons()
         best_hit: Optional[dict[str, Any]] = None
         best_score = 0
         for item in icons:

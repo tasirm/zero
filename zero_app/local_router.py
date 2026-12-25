@@ -204,6 +204,29 @@ def parse_local_intent(raw_text: str) -> Optional[LocalIntent]:
     if m_tab:
         return LocalIntent("new_tab", {"app": (m_tab.group(1) or "").strip()})
 
+    # Direct domain search/visit (e.g. "search facebook.com", "search github.com for fastapi")
+    m_sdom = re.match(
+        r"^search\s+(?:on\s+)?(?:https?://)?([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|dev|ai|app|in|co|edu|gov|tv|me|gg)(?:/\S*)?)(?:\s+for\s+(.+))?$",
+        text.strip(),
+        re.I,
+    )
+    if m_sdom:
+        return LocalIntent("search_domain", {"domain": m_sdom.group(1).strip(), "query": (m_sdom.group(2) or "").strip(" ?.")})
+
+    # Fast local window close (skips tabs so browser_tabs handles "close tab" / "close youtube tab")
+    if low in ("close window", "close this window", "close active window", "close current window", "close app", "close this app"):
+        return LocalIntent("close_window", {"target": ""})
+    m_close = re.match(r"^close\s+(?:the\s+|my\s+)?(.+)$", low)
+    if m_close:
+        ct = m_close.group(1).strip()
+        if ct and "tab" not in ct and not ct.startswith(("heavy ", "all ", "number ")):
+            return LocalIntent("close_window", {"target": ct})
+
+    # Fast dialog confirmation clicks (only fires in app.py if a real popup/dialog button exists!)
+    if low in ("yes", "ok", "okay", "confirm", "cancel", "no", "don't save", "dont save", "continue", "retry", "discard"):
+        btn = "Don't Save" if low in ("don't save", "dont save") else ("OK" if low in ("ok", "okay") else low.title())
+        return LocalIntent("dialog_button", {"button": btn})
+
     m_rag_idx = re.match(r"^index\s+(?:my\s+)?(?:folder|notes|docs|documents)(?:\s+(.+))?$", text, re.I)
     if m_rag_idx:
         return LocalIntent("rag_index", {"path": (m_rag_idx.group(1) or "").strip().strip('"')})

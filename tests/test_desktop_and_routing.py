@@ -154,3 +154,76 @@ def test_desktop_action_find_highlights_without_clicking():
     assert ok is True
     assert ("click",) not in calls
     assert any(c[0] == "guide" and c[1] == "Recycle Bin" for c in calls)
+
+
+def test_search_domain_close_window_and_dialog_intents():
+    s1 = parse_local_intent("Search facebook.com")
+    assert s1 is not None and s1.kind == "search_domain" and s1.args["domain"] == "facebook.com" and s1.args["query"] == ""
+
+    s2 = parse_local_intent("search github.com for fastapi")
+    assert s2 is not None and s2.kind == "search_domain" and s2.args["domain"] == "github.com" and s2.args["query"] == "fastapi"
+
+    # RAG & web search should NOT be hijacked by search_domain
+    assert parse_local_intent("search my notes for docker").kind == "rag_search"
+    assert parse_local_intent("search google for python") is None
+
+    c1 = parse_local_intent("Close recycle bin.")
+    assert c1 is not None and c1.kind == "close_window" and c1.args["target"] == "recycle bin"
+    assert parse_local_intent("close window").kind == "close_window"
+    # Tab commands must skip close_window
+    assert parse_local_intent("close youtube tab") is None
+
+    d1 = parse_local_intent("Yes.")
+    assert d1 is not None and d1.kind == "dialog_button" and d1.args["button"] == "Yes"
+    d2 = parse_local_intent("don't save")
+    assert d2 is not None and d2.kind == "dialog_button" and d2.args["button"] == "Don't Save"
+
+
+def test_gemini_thinking_config_and_400_fallback():
+    from unittest.mock import MagicMock
+
+    import httpx
+
+    from zero_app.config import AppConfig
+    from zero_app.providers import _NO_THINKING_MODELS, _gemini_thinking_config, call_vision_provider
+
+    _NO_THINKING_MODELS.clear()
+    assert _gemini_thinking_config("gemini-3.5-flash-lite") == {"thinkingLevel": "MINIMAL"}
+    assert _gemini_thinking_config("gemini-2.5-flash") == {"thinkingBudget": 0}
+    assert _gemini_thinking_config("gemini-1.5-flash") is None
+
+    # Simulate HTTP 400 complaining about thinkingConfig -> caches model & retries cleanly without it
+    bad = MagicMock(status_code=400, text="Unknown field thinkingConfig")
+    ok = MagicMock(status_code=200)
+    ok.json.return_value = {"candidates": [{"content": {"parts": [{"text": '{"commands":["done"]}'}]}}]}
+    client = MagicMock(spec=httpx.Client)
+    client.post.side_effect = [bad, ok]
+
+    cfg = AppConfig()
+    with patch("zero_app.providers.get_keys", return_value=[("env", "env", "fake-key")]):
+        raw, err, status = call_vision_provider(
+            client, "gemini:gemini-3.5-flash-lite", "SYS", "USER", b"", cfg, lambda: False, max_tokens=256, use_tools=False
+        )
+    assert err == "" and status == 200 and "done" in raw
+    assert client.post.call_count == 2
+    first_body = client.post.call_args_list[0].kwargs["json"]
+    second_body = client.post.call_args_list[1].kwargs["json"]
+    assert "systemInstruction" in first_body
+    assert "thinkingConfig" in first_body["generationConfig"]
+    assert "thinkingConfig" not in second_body["generationConfig"]
+    assert "gemini-3.5-flash-lite" in _NO_THINKING_MODELS
+    _NO_THINKING_MODELS.clear()
+
+
+def test_aim_precomputed_norm_and_early_exit():
+    from zero_app.aim import aim_click, build_aim_controls
+
+    raw = [
+        {"role": "button", "name": "Search", "rect": [500, 200, 600, 240]},
+        {"role": "button", "name": "Close (Ctrl+W)", "rect": [900, 10, 940, 40]},
+    ]
+    ctrls = build_aim_controls(raw, 0, 0, 1366, 768)
+    assert ctrls[0].norm_words == "search"
+    # Early-exit exact match under cursor
+    res = aim_click(ctrls, ctrls[0].cx_norm, ctrls[0].cy_norm, target="Search", phys_w=1366, phys_h=768)
+    assert res is not None and res["named"] is True and res["control"].name == "Search"

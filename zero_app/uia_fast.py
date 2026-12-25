@@ -52,6 +52,8 @@ public static class ZeroUIA {
   [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr ctx);
   [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(PIXEL pt);
   [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string cls, string title);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string cls, string title);
   struct PIXEL { public int x, y; }
 
   static bool dpiInit = false;
@@ -173,6 +175,45 @@ public static class ZeroUIA {
         arr.Add("{\"name\":\"" + nm + "\",\"selected\":" + sel.ToString().ToLowerInvariant() + ",\"header\":" + hdrStr + ",\"close\":" + clsStr + "}");
       }
     } catch {}
+    return "[" + String.Join(",", arr) + "]";
+  }
+
+  public static string DesktopIconsJson() {
+    EnsureDpi();
+    IntPtr lv = IntPtr.Zero;
+    IntPtr progman = FindWindowW("Progman", null);
+    if (progman != IntPtr.Zero) {
+      IntPtr sv = FindWindowExW(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
+      if (sv != IntPtr.Zero) lv = FindWindowExW(sv, IntPtr.Zero, "SysListView32", null);
+    }
+    if (lv == IntPtr.Zero) {
+      IntPtr w = IntPtr.Zero;
+      while ((w = FindWindowExW(IntPtr.Zero, w, "WorkerW", null)) != IntPtr.Zero) {
+        IntPtr sv = FindWindowExW(w, IntPtr.Zero, "SHELLDLL_DefView", null);
+        if (sv != IntPtr.Zero) { lv = FindWindowExW(sv, IntPtr.Zero, "SysListView32", null); if (lv != IntPtr.Zero) break; }
+      }
+    }
+    if (lv == IntPtr.Zero) return "[]";
+    var arr = new List<string>();
+    try {
+      var root = AutomationElement.FromHandle(lv);
+      if (root == null) return "[]";
+      var cache = new CacheRequest();
+      cache.Add(AutomationElement.NameProperty);
+      cache.Add(AutomationElement.BoundingRectangleProperty);
+      cache.TreeScope = TreeScope.Children;
+      var kids = root.GetUpdatedCache(cache).CachedChildren;
+      foreach (AutomationElement ch in kids) {
+        string nm = (ch.Cached.Name ?? "").Trim();
+        var r = ch.Cached.BoundingRectangle;
+        if (nm.Length == 0 || r.IsEmpty || r.Width < 12 || r.Height < 12) continue;
+        if (nm.Length > 80) nm = nm.Substring(0, 80);
+        nm = nm.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", " ").Replace("\n", " ");
+        int x1 = (int)Math.Round(r.X), y1 = (int)Math.Round(r.Y);
+        int x2 = (int)Math.Round(r.X + r.Width), y2 = (int)Math.Round(r.Y + r.Height);
+        arr.Add("{\"name\":\"" + nm + "\",\"rect\":[" + x1 + "," + y1 + "," + x2 + "," + y2 + "],\"cx\":" + ((x1 + x2) / 2) + ",\"cy\":" + ((y1 + y2) / 2) + "}");
+      }
+    } catch { return "[]"; }
     return "[" + String.Join(",", arr) + "]";
   }
 
@@ -334,6 +375,8 @@ while ($true) {
       $writer.WriteLine([ZeroUIA]::FocusedInfoJson([int]$req.selfPid))
     } elseif ($req.cmd -eq 'tabs') {
       $writer.WriteLine('{"ok":true,"tabs":' + [ZeroUIA]::BrowserTabsJson([long]$req.hwnd, [int]$req.selfPid) + '}')
+    } elseif ($req.cmd -eq 'desktop_icons') {
+      $writer.WriteLine('{"ok":true,"icons":' + [ZeroUIA]::DesktopIconsJson() + '}')
     } elseif ($req.cmd -eq 'gmail_draft') {
       $writer.WriteLine([ZeroUIA]::GmailDraftJson([long]$req.hwnd, [int]$req.selfPid))
     } elseif ($req.cmd -eq 'scan') {
@@ -580,6 +623,16 @@ def scan_browser_tabs_fast(hwnd: int) -> list[dict[str, Any]]:
     if not resp or not resp.get("ok"):
         return []
     return list(resp.get("tabs") or [])
+
+
+def scan_desktop_icons_fast() -> Optional[list[dict[str, Any]]]:
+    """Enumerate visible Desktop icons via warm C# CacheRequest daemon (~15-35 ms vs ~372 ms Python COM)."""
+    if os.name != "nt":
+        return None
+    resp = _FAST_UIA._request({"cmd": "desktop_icons"}, timeout_s=2.0)
+    if not resp or not resp.get("ok"):
+        return None
+    return list(resp.get("icons") or [])
 
 
 def probe_gmail_draft_fast(hwnd: int) -> Optional[dict[str, Any]]:

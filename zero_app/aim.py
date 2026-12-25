@@ -46,6 +46,8 @@ class AimControl:
     phys_rect: tuple[int, int, int, int] = (0, 0, 0, 0)
     selector: str = ""
     source: str = "uia"
+    norm_words: str = ""
+    norm_padded: str = ""
 
     @property
     def cx_norm(self) -> int:
@@ -77,14 +79,16 @@ def clean_label(name: str, max_len: int = 96) -> str:
 
 
 def _norm_label(s: str) -> str:
-    out = unicodedata.normalize("NFC", s or "").lower().strip()
+    raw = s or ""
+    out = (raw if raw.isascii() else unicodedata.normalize("NFC", raw)).lower().strip()
     out = _SHORTCUT_HINT_RE.sub("", out)
     out = _TRAILING_DOTS_RE.sub("", out)
     return out.strip()
 
 
 def _words(s: str) -> str:
-    norm = unicodedata.normalize("NFKC", s or "").lower()
+    raw = s or ""
+    norm = (raw if raw.isascii() else unicodedata.normalize("NFKC", raw)).lower()
     return _WORDS_RE.sub(" ", norm).strip()
 
 
@@ -99,6 +103,18 @@ def name_score(name: str, target: str) -> int:
     if len(b) >= 2 and f" {b} " in f" {a} ":
         return 2
     if len(a) >= 2 and f" {a} " in f" {b} ":
+        return 2
+    return 0
+
+
+def _precomputed_score(ctrl_words: str, ctrl_padded: str, tgt_words: str, tgt_padded: str) -> int:
+    if not ctrl_words or not tgt_words:
+        return 0
+    if ctrl_words == tgt_words:
+        return 3
+    if len(tgt_words) >= 2 and tgt_padded in ctrl_padded:
+        return 2
+    if len(ctrl_words) >= 2 and ctrl_padded in tgt_padded:
         return 2
     return 0
 
@@ -140,6 +156,7 @@ def build_aim_controls(
         top = max(0.0, (y1 - origin_y) * 1000.0 / ph)
         wn = min(1000.0 - left, cw * 1000.0 / pw)
         hn = min(1000.0 - top, ch * 1000.0 / ph)
+        nw = _words(name)
         items.append(
             AimControl(
                 role=role,
@@ -151,6 +168,8 @@ def build_aim_controls(
                 phys_rect=(int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2))),
                 selector=str(c.get("selector") or ""),
                 source=str(c.get("source") or source),
+                norm_words=nw,
+                norm_padded=f" {nw} " if nw else "",
             )
         )
     return items
@@ -187,10 +206,12 @@ def aim_click(
     px = float(nx) * sx
     py = float(ny) * sy
 
-    def gap(c: AimControl) -> float:
-        gx = max(c.left * sx - px, 0.0, px - (c.left + c.w) * sx)
-        gy = max(c.top * sy - py, 0.0, py - (c.top + c.h) * sy)
-        return math.hypot(gx, gy)
+    def gap_sq(c: AimControl) -> float:
+        l = c.left * sx
+        t = c.top * sy
+        gx = l - px if px < l else (px - (l + c.w * sx) if px > l + c.w * sx else 0.0)
+        gy = t - py if py < t else (py - (t + c.h * sy) if py > t + c.h * sy else 0.0)
+        return gx * gx + gy * gy
 
     def area(c: AimControl) -> float:
         return c.w * sx * c.h * sy
@@ -198,47 +219,59 @@ def aim_click(
     def snap_pt(c: AimControl) -> tuple[float, float]:
         # Inside text fields keep the model's X so caret lands where intended; otherwise exact center
         if c.role in ("field", "edit", "input", "textarea", "textbox"):
-            if gap(c) == 0.0 and px > c.left * sx + 2 and px < (c.left + c.w) * sx - 2:
+            if gap_sq(c) == 0.0 and px > c.left * sx + 2 and px < (c.left + c.w) * sx - 2:
                 return float(nx), c.top + c.h * 0.5
         return c.left + c.w * 0.5, c.top + c.h * 0.5
 
     reach = 0.10 * max(phys_w, phys_h)
+    reach_sq = reach * reach
+    far_reach_sq = (2.0 * reach) * (2.0 * reach)
     clean_t = _norm_label(target)
     if clean_t:
+        tgt_w = _words(clean_t)
+        tgt_pad = f" {tgt_w} " if tgt_w else ""
         best_sc = 0
-        found: list[AimControl] = []
+        found: list[tuple[float, float, AimControl]] = []
+        far: list[tuple[float, float, AimControl]] = []
         for c in controls:
-            sc = name_score(c.name, clean_t)
-            if not sc or gap(c) > reach:
+            gs = gap_sq(c)
+            if gs > far_reach_sq:
                 continue
-            if sc > best_sc:
-                best_sc = sc
-                found = []
-            if sc == best_sc:
-                found.append(c)
-        found.sort(key=lambda c: (gap(c), area(c)))
+            cw = c.norm_words or _words(c.name)
+            cp = c.norm_padded or (f" {cw} " if cw else "")
+            sc = _precomputed_score(cw, cp, tgt_w, tgt_pad)
+            if not sc:
+                continue
+            if sc == 3 and gs == 0.0:
+                rx, ry = snap_pt(c)
+                return {"nx": rx, "ny": ry, "control": c, "named": True}
+            if gs <= reach_sq:
+                if sc > best_sc:
+                    best_sc = sc
+                    found = []
+                if sc == best_sc:
+                    found.append((gs, area(c), c))
+            elif sc == 3:
+                far.append((gs, area(c), c))
         if found:
-            first = found[0]
-            second = found[1] if len(found) > 1 else None
-            if not (second is not None and (gap(second) - gap(first)) < 4.0 and gap(first) > 0.0):
+            found.sort(key=lambda t: (t[0], t[1]))
+            g0, _, first = found[0]
+            if not (len(found) > 1 and (math.sqrt(found[1][0]) - math.sqrt(g0)) < 4.0 and g0 > 0.0):
                 rx, ry = snap_pt(first)
                 return {"nx": rx, "ny": ry, "control": first, "named": True}
-        else:
+        elif far:
             # Exact unique name a bit further away (model misjudged position by >1 control width)
-            far = [c for c in controls if name_score(c.name, clean_t) == 3 and gap(c) <= 2.0 * reach]
-            far.sort(key=lambda c: (gap(c), area(c)))
-            if far:
-                near = far[0]
-                other = far[1] if len(far) > 1 else None
-                if not (other is not None and gap(other) < 2.0 * gap(near)):
-                    rx, ry = snap_pt(near)
-                    return {"nx": rx, "ny": ry, "control": near, "named": True}
+            far.sort(key=lambda t: (t[0], t[1]))
+            g0, _, near = far[0]
+            if not (len(far) > 1 and math.sqrt(far[1][0]) < 2.0 * math.sqrt(g0)):
+                rx, ry = snap_pt(near)
+                return {"nx": rx, "ny": ry, "control": near, "named": True}
 
     # If the point already landed directly inside a control, snap to its center
-    under = [c for c in controls if gap(c) == 0.0]
+    under = [(area(c), c) for c in controls if gap_sq(c) == 0.0]
     if under:
-        under.sort(key=area)
-        best = under[0]
+        under.sort(key=lambda t: t[0])
+        best = under[0][1]
         rx, ry = snap_pt(best)
         return {"nx": rx, "ny": ry, "control": best, "named": False}
     return None

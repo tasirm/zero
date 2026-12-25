@@ -585,7 +585,7 @@ class ZeroEngine:
                 return _demo_reply(goal, frame, mode), "", spec
             raw, err, status = call_vision_provider(
                 self._http, spec, _SYSTEM_PROMPT, prompt, annotated_jpeg, cfg, self._is_cancelled,
-                max_tokens=512, use_tools=use_tools,
+                max_tokens=256 if cfg.fast_mode else 512, use_tools=use_tools,
             )
             if not err:
                 if idx > 0:
@@ -660,10 +660,10 @@ class ZeroEngine:
                 self.on_event({"type": "computer.label.updated", "data": {"label": "Paused"}})
                 return
 
-            # 1) Parallel Capture + UIA scan (Fast Mode uses 1024px q=62 JPEG for ~35ms capture & faster LLM TTFB!)
+            # 1) Parallel Capture + UIA scan (Fast Mode uses 896px q=55 JPEG for smaller upload & faster LLM TTFB!)
             t_par = time.monotonic()
-            max_w = 0 if cfg.native_frame_capture else (min(cfg.frame_max_width, 1024) if cfg.fast_mode else cfg.frame_max_width)
-            cap_q = min(cfg.jpeg_quality, 62) if cfg.fast_mode else cfg.jpeg_quality
+            max_w = 0 if cfg.native_frame_capture else (min(cfg.frame_max_width, 896) if cfg.fast_mode else cfg.frame_max_width)
+            cap_q = min(cfg.jpeg_quality, 55) if cfg.fast_mode else cfg.jpeg_quality
             scope = "app" if (cfg.capture_scope == "app" and cfg.target_app) else cfg.capture_scope
 
             fg_now = frontmost_window()
@@ -709,7 +709,7 @@ class ZeroEngine:
                             )
                     except Exception:
                         d_out = []
-                f_raw = scan_window_fast(pre_ax_hwnd, max_nodes=512, max_items=96, budget_ms=260) if (cfg.fast_mode and pre_ax_hwnd) else None
+                f_raw = scan_window_fast(pre_ax_hwnd, max_nodes=512, max_items=96, budget_ms=400) if (cfg.fast_mode and pre_ax_hwnd) else None
                 return d_out, f_raw, round((time.monotonic() - tu0) * 1000.0, 1)
 
             if cfg.fast_mode and pre_ax_hwnd:
@@ -952,6 +952,18 @@ class ZeroEngine:
                 m_el = re.search(r"#(\d+)", line)
                 if m_el:
                     item["element"] = {"n": int(m_el.group(1))}
+
+                # Guard against invalid blind (0, 0) Vision coordinates when not snapped by aim() or #N
+                if (
+                    verb in ("click", "double")
+                    and not snapped
+                    and first_pt is not None
+                    and first_pt[0] <= 2.0
+                    and first_pt[1] <= 2.0
+                    and not (args and args[0].startswith("#"))
+                ):
+                    self.on_event({"type": "say", "data": {"text": "Skipped invalid (0, 0) click coordinate — please try a more specific target."}})
+                    break
 
                 # Fast Win32 WindowFromPoint hit-test before clicking in Fast Mode (blocks clicking through popups!)
                 if cfg.fast_mode and mode == "drive" and verb in ("click", "double") and ax_hwnd and frame is not None and args and not args[0].startswith("#"):

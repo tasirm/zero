@@ -106,6 +106,21 @@ def _resolve_openai_base(vendor: str, cfg: AppConfig) -> Optional[str]:
     return None
 
 
+_NO_THINKING_MODELS: set[str] = set()
+
+
+def _gemini_thinking_config(model_name: str) -> Optional[dict[str, Any]]:
+    """Return minimal-latency thinkingConfig for Gemini 2.5 (budget=0) or 3+ (level=MINIMAL)."""
+    low = (model_name or "").lower()
+    if low in _NO_THINKING_MODELS:
+        return None
+    if "gemini-3" in low:
+        return {"thinkingLevel": "MINIMAL"}
+    if "gemini-2.5" in low:
+        return {"thinkingBudget": 0}
+    return None
+
+
 def call_vision_provider(
     client: httpx.Client,
     provider_spec: str,
@@ -151,20 +166,25 @@ def call_vision_provider(
         keys = get_keys("gemini", mode=cfg.key_rotation_mode)
         if not keys:
             return "", "No Gemini API key configured. Add one in Settings → API Keys.", 401
-        parts: list[dict[str, Any]] = [{"text": system_prompt + "\n\n" + user_prompt}]
+        parts: list[dict[str, Any]] = [{"text": user_prompt}]
         if img_b64:
             parts.append({"inline_data": {"mime_type": "image/jpeg", "data": img_b64}})
         last_err, last_status = "", 0
+        think_cfg = _gemini_thinking_config(model_name)
         for key_id, _, secret in keys:
             if is_cancelled():
                 return "", "cancelled", 0
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+            gen_cfg: dict[str, Any] = {
+                "temperature": 0.1,
+                "maxOutputTokens": max_tokens,
+            }
+            if think_cfg is not None:
+                gen_cfg["thinkingConfig"] = think_cfg
             body: dict[str, Any] = {
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
                 "contents": [{"parts": parts}],
-                "generationConfig": {
-                    "temperature": 0.1,
-                    "maxOutputTokens": max_tokens,
-                },
+                "generationConfig": gen_cfg,
             }
             if use_tools:
                 body["tools"] = [{"functionDeclarations": [{
@@ -192,12 +212,20 @@ def call_vision_provider(
                         key_pool.record_invalid("gemini", key_id)
                     last_err = f"HTTP {r.status_code} invalid Gemini key"
                     continue
-                if r.status_code == 400 and use_tools:
-                    # Retry cleanly without toolConfig on older models that reject function calling
-                    return call_vision_provider(
-                        client, provider_spec, system_prompt, user_prompt, img_jpeg,
-                        cfg, is_cancelled, max_tokens=max_tokens, use_tools=False,
-                    )
+                if r.status_code == 400:
+                    err_low = (r.text or "").lower()
+                    if think_cfg is not None and "thinking" in err_low:
+                        _NO_THINKING_MODELS.add(model_name.lower())
+                        return call_vision_provider(
+                            client, provider_spec, system_prompt, user_prompt, img_jpeg,
+                            cfg, is_cancelled, max_tokens=max_tokens, use_tools=use_tools,
+                        )
+                    if use_tools:
+                        # Retry cleanly without toolConfig on older models that reject function calling
+                        return call_vision_provider(
+                            client, provider_spec, system_prompt, user_prompt, img_jpeg,
+                            cfg, is_cancelled, max_tokens=max_tokens, use_tools=False,
+                        )
                 last_err = f"Gemini HTTP {r.status_code}: {r.text[:160]}"
             except Exception as exc:
                 last_err = scrub_secret(f"Gemini error: {exc}")

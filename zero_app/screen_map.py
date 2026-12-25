@@ -603,12 +603,24 @@ def shutdown_ocr_worker() -> None:
     _OCR_WORKER.stop()
 
 
+def prewarm_ocr_worker() -> None:
+    """Start the persistent PowerShell OCR worker in the background to eliminate ~2.5s cold spike."""
+    if os.name != "nt":
+        return
+
+    def _warm():
+        with _OCR_WORKER._lock:
+            _OCR_WORKER._ensure_started()
+
+    threading.Thread(target=_warm, name="ZeroOCRWarm", daemon=True).start()
+
+
 def ocr_image_lines(
     image_bytes: bytes,
     timeout_s: float = 8.0,
     use_cache: bool = True,
 ) -> list[dict[str, Any]]:
-    """Run offline Windows.Media.Ocr via persistent worker (with hash cache)."""
+    """Run offline Windows.Media.Ocr via persistent worker (with hash cache & fast BMP handoff)."""
     global _OCR_CACHE_HASH, _OCR_CACHE_ITEMS
     if os.name != "nt" or not image_bytes:
         return []
@@ -622,9 +634,9 @@ def ocr_image_lines(
     tmp_img: Optional[Path] = None
     try:
         img = Image.open(BytesIO(image_bytes)).convert("RGB")
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+        with tempfile.NamedTemporaryFile(suffix=".bmp", delete=False) as f:
             tmp_img = Path(f.name)
-        img.save(tmp_img, format="PNG")
+        img.save(tmp_img, format="BMP")
         data = _OCR_WORKER.recognize(tmp_img, timeout_s=timeout_s)
         if data is None:
             return []

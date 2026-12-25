@@ -116,6 +116,20 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Save a PNG screenshot of the primary screen to the user's Desktop.",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "zero_browser_dom",
+        "description": "Read exact interactive DOM elements (CSS selector + physical desktop rect) from a Chrome/Edge tab with --remote-debugging-port enabled.",
+        "inputSchema": {"type": "object", "properties": {"port": {"type": "integer"}}},
+    },
+    {
+        "name": "zero_icon_match",
+        "description": "Locate a built-in glyph (close, settings, search, plus, menu, back, refresh, play, pause) or saved template icon on screen without vision tokens.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}, "threshold": {"type": "number"}},
+            "required": ["name"],
+        },
+    },
 ]
 
 # Accept legacy igris_* names cleanly so existing Claude/Cursor configs keep working!
@@ -157,13 +171,22 @@ def _handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         els = build_scene_map(
             uia, frame, active_hwnd=hwnd, include_desktop=True, include_taskbar=True,
             include_ocr=bool(args.get("include_ocr", True)),
+            include_dom=True,
+            active_exe=(fg.exe if fg else ""),
+            active_title=(fg.title if fg else ""),
+            active_rect=(fg.rect if fg else None),
+            include_icons=True,
         )
         folder = detect_explorer_folder_path(hwnd) if fg and "explorer" in (fg.exe or "").lower() else ""
         payload = {
             "summary": format_scene_summary(els, active_folder=folder),
             "count": len(els),
             "elements": [
-                {"id": e.id, "source": e.source, "role": e.role, "text": e.text, "rect": list(e.rect), "center": [e.cx, e.cy]}
+                {
+                    "id": e.id, "source": e.source, "role": e.role, "text": e.text,
+                    "rect": list(e.rect), "center": [e.cx, e.cy],
+                    "confidence": e.confidence, "selector": e.selector,
+                }
                 for e in els[:120]
             ],
         }
@@ -233,6 +256,35 @@ def _handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         p = take_screenshot_to_desktop()
         return {"content": [{"type": "text", "text": f"Saved screenshot to {p}"}]}
 
+    if canonical == "zero_browser_dom":
+        from .browser_dom import cdp_launch_tip, scan_active_browser_dom
+
+        port = int(args.get("port") or 9222)
+        fg = frontmost_window()
+        els, url = scan_active_browser_dom(port=port, win_rect=(fg.rect if fg else None), active_title=(fg.title if fg else ""))
+        if not els and not url:
+            return {"content": [{"type": "text", "text": json.dumps({"available": False, "tip": cdp_launch_tip(port=port)})}]}
+        return {"content": [{"type": "text", "text": json.dumps({
+            "available": True, "url": url, "count": len(els),
+            "elements": [{"id": e.id, "role": e.role, "text": e.text, "selector": e.selector, "rect": list(e.rect), "center": [e.cx, e.cy]} for e in els[:120]],
+        })}]}
+
+    if canonical == "zero_icon_match":
+        from .icon_matcher import match_named_template
+
+        icon_name = str(args.get("name", "")).strip()
+        thr = float(args.get("threshold") or 0.68)
+        cap = ScreenCapturer()
+        frame = cap.grab(max_width=1280, jpeg_quality=82, blackout_pw_mgrs=True, force_send=True)
+        if frame is None:
+            return {"content": [{"type": "text", "text": "Capture failed"}], "isError": True}
+        hit = match_named_template(frame, icon_name, threshold=thr)
+        if not hit:
+            return {"content": [{"type": "text", "text": json.dumps({"found": False, "name": icon_name})}], "isError": True}
+        rect, score = hit
+        cx, cy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+        return {"content": [{"type": "text", "text": json.dumps({"found": True, "name": icon_name, "score": score, "rect": list(rect), "center": [cx, cy]})}]}
+
     return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
 
 
@@ -251,7 +303,7 @@ def handle_rpc(msg: dict[str, Any]) -> dict[str, Any] | None:
             "result": {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "zero", "version": "1.1.0"},
+                "serverInfo": {"name": "zero", "version": "1.2.0"},
             },
         }
     if method == "tools/list":

@@ -10,7 +10,7 @@ from typing import Any, Optional
 
 from PIL import Image
 
-from .win_platform import primary_screen_rect
+from .win_platform import monitor_rect_for_window, primary_screen_rect
 
 
 def _mss_cls():
@@ -43,11 +43,11 @@ def perceptual_diff(before_thumb: bytes, after_thumb: bytes) -> float:
     return total / float(len(before_thumb))
 
 
-def fast_screen_thumb(rect: Optional[tuple[int, int, int, int]] = None) -> bytes:
-    """Sub-20ms grayscale thumbnail for perceptual before/after verification."""
+def fast_screen_thumb(rect: Optional[tuple[int, int, int, int]] = None, hwnd: int = 0) -> bytes:
+    """Sub-20ms grayscale thumbnail for perceptual before/after verification on the right monitor."""
     try:
         if rect is None:
-            x, y, w, h = primary_screen_rect()
+            x, y, w, h = monitor_rect_for_window(hwnd) if hwnd else primary_screen_rect()
         else:
             l, t, r, b = rect
             x, y, w, h = int(l), int(t), max(8, int(r - l)), max(8, int(b - t))

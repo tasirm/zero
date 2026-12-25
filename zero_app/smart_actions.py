@@ -37,6 +37,7 @@ from .win_platform import (
     frontmost_window,
     launch_windows_app,
     list_visible_windows,
+    monitor_rect_for_window,
     primary_screen_rect,
 )
 
@@ -97,7 +98,8 @@ def take_screenshot_to_desktop() -> Path:
     desktop.mkdir(parents=True, exist_ok=True)
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     out = desktop / f"Zero_Screenshot_{ts}.png"
-    x, y, w, h = primary_screen_rect()
+    fg_cap = frontmost_window()
+    x, y, w, h = monitor_rect_for_window(fg_cap.hwnd) if fg_cap and fg_cap.hwnd else primary_screen_rect()
     mss_cls = getattr(mss, "MSS", mss.mss)
     with mss_cls() as sct:
         raw = sct.grab({"left": x, "top": y, "width": w, "height": h})
@@ -346,7 +348,8 @@ def ai_vision_with_fallback(prompt: str, max_tokens: int = 400, rotation_mode: s
     from PIL import Image
     from .win_platform import blackout_rects, list_visible_windows, password_manager_rects
 
-    x, y, w, h = primary_screen_rect()
+    fg_cap = frontmost_window()
+    x, y, w, h = monitor_rect_for_window(fg_cap.hwnd) if fg_cap and fg_cap.hwnd else primary_screen_rect()
     mss_cls = getattr(mss, "MSS", mss.mss)
     with mss_cls() as sct:
         raw = sct.grab({"left": x, "top": y, "width": w, "height": h})
@@ -736,12 +739,12 @@ def try_smart_local_action(
                     on_overlay({"kind": "highlight", "rect": rect, "label": label.split(":", 1)[-1], "color": "#34C77B", "ttl_ms": 1800})
                     return True, f"Clicked '{label.split(':', 1)[-1]}' (0 API calls)"
                 # Dry-run / Guide: draw direct arrow + precision reticle straight to the real element!
-                _, _, sw, sh = primary_screen_rect()
+                mx, my, mw, mh = monitor_rect_for_window(last_user_hwnd) if last_user_hwnd else primary_screen_rect()
                 clean_lbl = label.split(":", 1)[-1]
                 on_overlay({"kind": "clear"})
                 on_overlay({"kind": "highlight", "rect": rect, "label": clean_lbl, "color": "#38BDF8", "ttl_ms": 7000})
                 on_overlay({"kind": "reticle", "x": cx, "y": cy, "color": "#38BDF8", "ttl_ms": 7000})
-                on_overlay({"kind": "arrow", "x1": sw // 2, "y1": sh // 2, "x2": cx, "y2": max(10, rect[1] - 4), "label": f"Click {clean_lbl}", "color": "#38BDF8", "ttl_ms": 7000})
+                on_overlay({"kind": "arrow", "x1": mx + mw // 2, "y1": my + mh // 2, "x2": cx, "y2": max(10, rect[1] - 4), "label": f"Click {clean_lbl}", "color": "#38BDF8", "ttl_ms": 7000})
                 on_overlay({"kind": "move_companion", "x": cx, "y": cy, "label": clean_lbl, "ghost": (mode == "dry-run")})
                 return True, f"Pointed to '{clean_lbl}' (0 API calls)"
 

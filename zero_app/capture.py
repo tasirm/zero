@@ -11,12 +11,14 @@ from typing import Optional
 import mss  # type: ignore
 from PIL import Image
 
+from .config import is_window_blocked
 from .verifier import compute_thumb, perceptual_diff
 from .win_platform import (
     blackout_rects,
     find_target_windows,
     frontmost_window,
     list_visible_windows,
+    monitor_rect_for_window,
     password_manager_rects,
     primary_screen_rect,
     virtual_screen_rect,
@@ -93,6 +95,8 @@ class ScreenCapturer:
         jpeg_quality: int = 72,
         blackout_pw_mgrs: bool = True,
         force_send: bool = False,
+        blocked_apps: Optional[list[str]] = None,
+        auto_window_roi: bool = False,
     ) -> Optional[CapturedFrame]:
         now = time.monotonic()
         t0 = now
@@ -102,7 +106,11 @@ class ScreenCapturer:
         target_title = ""
         target_exe = ""
 
-        if capture_scope == "app" and target_app:
+        effective_scope = capture_scope
+        if effective_scope == "screen" and auto_window_roi:
+            effective_scope = "window_roi"
+
+        if effective_scope == "app" and target_app:
             matched = find_target_windows(target_app)
             if not matched:
                 return None
@@ -115,24 +123,28 @@ class ScreenCapturer:
             target_pid = tw.pid
             target_title = tw.title
             target_exe = tw.exe
-        elif capture_scope == "window_roi":
-            px, py, pw, ph = primary_screen_rect()
-            origin_x, origin_y, phys_w, phys_h = px, py, pw, ph
+        elif effective_scope == "window_roi":
+            vx, vy, vw, vh = virtual_screen_rect()
             fg = frontmost_window()
             if fg is not None and fg.hwnd:
+                mx, my, mw, mh = monitor_rect_for_window(fg.hwnd)
+                origin_x, origin_y, phys_w, phys_h = mx, my, mw, mh
                 l, t, r, b = fg.rect
-                cl = max(px, l)
-                ct = max(py, t)
-                cr = min(px + pw, r)
-                cb = min(py + ph, b)
+                # Clamp against full virtual desktop so Monitor 2 (including negative X/Y) works!
+                cl = max(vx, l)
+                ct = max(vy, t)
+                cr = min(vx + vw, r)
+                cb = min(vy + vh, b)
                 rw, rh = cr - cl, cb - ct
-                if rw >= 320 and rh >= 240 and (rw * rh) < int(pw * ph * 0.75):
+                if rw >= 320 and rh >= 240 and (rw * rh) < int(mw * mh * 0.75):
                     origin_x, origin_y, phys_w, phys_h = cl, ct, rw, rh
                     target_hwnd = fg.hwnd
                     target_pid = fg.pid
                     target_title = fg.title
                     target_exe = fg.exe
-        elif capture_scope == "virtual":
+            else:
+                origin_x, origin_y, phys_w, phys_h = primary_screen_rect()
+        elif effective_scope == "virtual":
             origin_x, origin_y, phys_w, phys_h = virtual_screen_rect()
         else:
             origin_x, origin_y, phys_w, phys_h = primary_screen_rect()
@@ -150,13 +162,18 @@ class ScreenCapturer:
             return None
         self.last_grab_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
-        # Black out visible password managers before ANY compression or network send
+        # Black out visible password managers & user-configured hands-off apps before ANY compression or upload
         bo_count = 0
+        redact_rects: list[tuple[int, int, int, int]] = []
         if blackout_pw_mgrs:
-            pw_rects = password_manager_rects(wins)
-            if pw_rects:
-                blackout_rects(img, pw_rects, origin_x=origin_x, origin_y=origin_y)
-                bo_count = len(pw_rects)
+            redact_rects.extend(password_manager_rects(wins))
+        if blocked_apps:
+            for w_info in wins:
+                if is_window_blocked(w_info.exe, w_info.title, blocked_apps):
+                    redact_rects.append(w_info.rect)
+        if redact_rects:
+            blackout_rects(img, redact_rects, origin_x=origin_x, origin_y=origin_y)
+            bo_count = len(redact_rects)
 
         # Downscale for faster streaming & lower free-tier token usage
         w, h = img.size

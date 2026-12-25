@@ -8,8 +8,8 @@ import math
 import time
 from typing import Any, Optional
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
 from .win_platform import exclude_from_capture, make_window_click_through, virtual_screen_rect
@@ -74,17 +74,42 @@ class CompanionOverlay(QWidget):
         self._timer.start()
 
     def fit_primary_screen(self) -> None:
-        """Span the full virtual desktop across ALL connected monitors (#11)."""
+        """Span all connected monitors accurately even with mixed per-monitor DPI scaling."""
+        screens = QGuiApplication.screens()
+        if screens:
+            total = QRect()
+            self._screen_maps: list[tuple[tuple[int, int, int, int], QRect, float]] = []
+            for s in screens:
+                g = s.geometry()
+                dpr = max(1.0, float(s.devicePixelRatio()))
+                phys = (
+                    int(round(g.x() * dpr)),
+                    int(round(g.y() * dpr)),
+                    int(round((g.x() + g.width()) * dpr)),
+                    int(round((g.y() + g.height()) * dpr)),
+                )
+                self._screen_maps.append((phys, g, dpr))
+                total = total.united(g)
+            self._dpr = max(1.0, float(self.screen().devicePixelRatio() if self.screen() else 1.0))
+            self._ox = float(total.x())
+            self._oy = float(total.y())
+            self.setGeometry(total)
+            return
         x, y, w, h = virtual_screen_rect()
-        scr = self.screen()
-        dpr = scr.devicePixelRatio() if scr else 1.0
-        self._dpr = max(1.0, float(dpr))
+        self._screen_maps = []
+        self._dpr = 1.0
         self._ox = float(x)
         self._oy = float(y)
-        self.setGeometry(int(x / self._dpr), int(y / self._dpr), int(w / self._dpr), int(h / self._dpr))
+        self.setGeometry(x, y, w, h)
 
     def _to_logical(self, sx: float, sy: float) -> tuple[float, float]:
-        return (sx - self._ox) / self._dpr, (sy - self._oy) / self._dpr
+        """Convert physical desktop pixels to overlay-local Qt logical coordinates across mixed DPI."""
+        for (px1, py1, px2, py2), lgeo, dpr in getattr(self, "_screen_maps", ()):
+            if px1 <= sx <= px2 and py1 <= sy <= py2:
+                lx = lgeo.x() + (sx - px1) / dpr
+                ly = lgeo.y() + (sy - py1) / dpr
+                return lx - self._ox, ly - self._oy
+        return (sx / self._dpr) - self._ox, (sy / self._dpr) - self._oy
 
     def show_guide_path(self, steps: list[dict[str, Any]], ttl_ms: int = 12000) -> None:
         """Draw a chained multi-step visual Guide path: 1 -> 2 -> 3 (#5)."""

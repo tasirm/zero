@@ -1,0 +1,53 @@
+name: Release Windows EXE
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-exe:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies + PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Build Zero.exe
+        run: |
+          pyinstaller --noconfirm --clean --onefile --windowed `
+            --name Zero `
+            --icon assets/zero_icon.ico `
+            --add-data "assets;assets" `
+            --hidden-import zero_app.providers `
+            --hidden-import zero_app.browser_dom `
+            --hidden-import zero_app.icon_matcher `
+            --hidden-import zero_app.local_router `
+            main.py
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Zero-Windows-EXE
+          path: dist/Zero.exe
+
+      - name: Attach to GitHub Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Zero.exe

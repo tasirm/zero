@@ -184,6 +184,49 @@ def primary_screen_rect() -> tuple[int, int, int, int]:
     return 0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
 
 
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("rcMonitor", wt.RECT),
+        ("rcWork", wt.RECT),
+        ("dwFlags", wt.DWORD),
+    ]
+
+
+def _monitor_info_rect(hmon, work_area: bool = False) -> tuple[int, int, int, int]:
+    mi = _MONITORINFO()
+    mi.cbSize = ctypes.sizeof(_MONITORINFO)
+    if hmon and user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+        rc = mi.rcWork if work_area else mi.rcMonitor
+        w = max(1, int(rc.right - rc.left))
+        h = max(1, int(rc.bottom - rc.top))
+        return int(rc.left), int(rc.top), w, h
+    return primary_screen_rect()
+
+
+def monitor_rect_for_window(hwnd: int, work_area: bool = False) -> tuple[int, int, int, int]:
+    """Return (left, top, width, height) of the monitor hosting hwnd (or primary if unavailable)."""
+    if sys.platform != "win32" or user32 is None or not hwnd:
+        return primary_screen_rect()
+    try:
+        hmon = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+        return _monitor_info_rect(hmon, work_area=work_area)
+    except Exception:
+        return primary_screen_rect()
+
+
+def monitor_rect_for_point(x: int, y: int, work_area: bool = False) -> tuple[int, int, int, int]:
+    """Return (left, top, width, height) of the monitor nearest physical point (x, y)."""
+    if sys.platform != "win32" or user32 is None:
+        return primary_screen_rect()
+    try:
+        pt = wt.POINT(int(x), int(y))
+        hmon = user32.MonitorFromPoint(pt, 2)  # MONITOR_DEFAULTTONEAREST
+        return _monitor_info_rect(hmon, work_area=work_area)
+    except Exception:
+        return primary_screen_rect()
+
+
 def virtual_screen_rect() -> tuple[int, int, int, int]:
     """Return full multi-monitor virtual desktop (left, top, width, height) including negative offsets."""
     if sys.platform != "win32":

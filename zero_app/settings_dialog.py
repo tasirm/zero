@@ -54,6 +54,7 @@ class SettingsDialog(QDialog):
         routines_list: list[str] | None = None,
         on_delete_routine: Callable[[str], None] | None = None,
         on_test_calibration: Callable[[int, int], None] | None = None,
+        on_rerun_task: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self.cfg = cfg
@@ -65,6 +66,7 @@ class SettingsDialog(QDialog):
         self._routines_list = routines_list or []
         self._on_delete_routine = on_delete_routine
         self._on_test_calibration = on_test_calibration
+        self._on_rerun_task = on_rerun_task
         self._key_inputs: dict[str, QLineEdit] = {}
         self._key_status: dict[str, QLabel] = {}
 
@@ -185,6 +187,20 @@ class SettingsDialog(QDialog):
         self.fps_spin.setValue(self.cfg.frame_fps)
         self.fps_spin.setSuffix(" fps")
         form.addRow("Capture rate:", self.fps_spin)
+
+        self.scope_combo = QComboBox()
+        self.scope_combo.addItem("Primary Screen", "screen")
+        self.scope_combo.addItem("Active Window ROI (sharper text · fewer tokens)", "window_roi")
+        self.scope_combo.addItem("All Monitors (Virtual Desktop)", "virtual")
+        self.scope_combo.addItem("Private App Target (selected in Popover)", "app")
+        scidx = self.scope_combo.findData(self.cfg.capture_scope)
+        if scidx >= 0:
+            self.scope_combo.setCurrentIndex(scidx)
+        form.addRow("Capture scope:", self.scope_combo)
+
+        self.auto_roi_chk = QCheckBox("Auto-crop to active window when it covers <75% of monitor")
+        self.auto_roi_chk.setChecked(self.cfg.auto_window_roi)
+        form.addRow("", self.auto_roi_chk)
 
         self.theme_combo = QComboBox()
         self.theme_combo.addItem("Dark", "dark")
@@ -495,6 +511,44 @@ class SettingsDialog(QDialog):
         self.app_notes_chk.setChecked(self.cfg.app_notes_enabled)
         layout.addWidget(self.app_notes_chk)
 
+        # ---- Browser DOM & Visual Intelligence ----
+        intel_row = QHBoxLayout()
+        self.cdp_chk = QCheckBox("Browser DOM Bridge (CDP loopback port):")
+        self.cdp_chk.setChecked(self.cfg.cdp_enabled)
+        intel_row.addWidget(self.cdp_chk)
+        self.cdp_port_spin = QSpinBox()
+        self.cdp_port_spin.setRange(1024, 65535)
+        self.cdp_port_spin.setValue(int(self.cfg.cdp_port))
+        intel_row.addWidget(self.cdp_port_spin)
+        copy_cdp_btn = QPushButton("Copy Browser Flag")
+
+        def _copy_cdp_flag():
+            from PySide6.QtWidgets import QApplication
+            from .browser_dom import cdp_launch_tip
+
+            QApplication.clipboard().setText(cdp_launch_tip("msedge.exe", self.cdp_port_spin.value()))
+            copy_cdp_btn.setText("Copied!")
+
+        copy_cdp_btn.clicked.connect(_copy_cdp_flag)
+        intel_row.addWidget(copy_cdp_btn)
+        intel_row.addStretch()
+        layout.addLayout(intel_row)
+
+        self.icon_match_chk = QCheckBox("Pure-Pillow icon/template matching for unlabeled toolbar buttons")
+        self.icon_match_chk.setChecked(self.cfg.enable_icon_matching)
+        layout.addWidget(self.icon_match_chk)
+
+        self.redact_pii_chk = QCheckBox("Also mask visible emails & phone numbers in OCR before cloud upload")
+        self.redact_pii_chk.setChecked(self.cfg.redact_pii_in_ocr)
+        layout.addWidget(self.redact_pii_chk)
+
+        blk_lbl = QLabel("Hands-off blocked apps / window titles (comma-separated — blacked out & never clicked):")
+        blk_lbl.setStyleSheet("font-size: 11.5px; color: #98A1B3;")
+        layout.addWidget(blk_lbl)
+        self.blocked_apps_edit = QLineEdit(", ".join(self.cfg.blocked_apps))
+        self.blocked_apps_edit.setPlaceholderText("e.g. chase, bank, payroll, keepass, admin portal")
+        layout.addWidget(self.blocked_apps_edit)
+
         warn = QFrame()
         warn.setObjectName("SubCard")
         wl = QVBoxLayout(warn)
@@ -558,6 +612,7 @@ class SettingsDialog(QDialog):
         table.setHorizontalHeaderLabels(["Time", "Mode", "Action / Task", "Coords", "Source", "Verified", "Latency", "Status"])
         table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         for row, item in enumerate(hist):
             ts = datetime.datetime.fromtimestamp(float(item.get("ts", 0))).strftime("%H:%M:%S")
             table.setItem(row, 0, QTableWidgetItem(ts))
@@ -579,6 +634,25 @@ class SettingsDialog(QDialog):
             table.setItem(row, 6, lat_item)
             table.setItem(row, 7, QTableWidgetItem(str(item.get("status", ""))))
         layout.addWidget(table, 1)
+
+        rerun_row = QHBoxLayout()
+        rerun_row.addStretch()
+        rerun_btn = QPushButton("Re-run Selected Task")
+        rerun_btn.setObjectName("PrimaryBtn")
+
+        def _rerun_selected():
+            r = table.currentRow()
+            if r < 0:
+                return
+            cell = table.item(r, 2)
+            task_txt = cell.text().strip() if cell else ""
+            if task_txt and self._on_rerun_task:
+                self._on_rerun_task(task_txt)
+                self.accept()
+
+        rerun_btn.clicked.connect(_rerun_selected)
+        rerun_row.addWidget(rerun_btn)
+        layout.addLayout(rerun_row)
         return w
 
     # ---------------- Tab 6: Diagnostics & Self-Health (#10) ----------------
@@ -709,6 +783,8 @@ class SettingsDialog(QDialog):
         new_cfg.decider = str(self.decider_combo.currentData() or "local")
         new_cfg.frame_max_width = int(self.max_width_spin.value())
         new_cfg.frame_fps = float(self.fps_spin.value())
+        new_cfg.capture_scope = str(self.scope_combo.currentData() or "screen")
+        new_cfg.auto_window_roi = self.auto_roi_chk.isChecked()
         new_cfg.theme = str(self.theme_combo.currentData() or "dark")
 
         new_cfg.always_listening = self.always_chk.isChecked()
@@ -749,6 +825,11 @@ class SettingsDialog(QDialog):
         new_cfg.pointer_offset_x = int(self.cal_x_spin.value())
         new_cfg.pointer_offset_y = int(self.cal_y_spin.value())
         new_cfg.app_notes_enabled = self.app_notes_chk.isChecked()
+        new_cfg.cdp_enabled = self.cdp_chk.isChecked()
+        new_cfg.cdp_port = int(self.cdp_port_spin.value())
+        new_cfg.enable_icon_matching = self.icon_match_chk.isChecked()
+        new_cfg.redact_pii_in_ocr = self.redact_pii_chk.isChecked()
+        new_cfg.blocked_apps = [p.strip() for p in self.blocked_apps_edit.text().split(",") if p.strip()]
 
         # Parse macros
         macros = []

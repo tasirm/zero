@@ -91,6 +91,50 @@ def run_diagnostics(
         "ok": True,
         "detail": f"{cfg.speed_mode.title()} ({cfg.frame_fps} fps · {cfg.frame_max_width}px)",
     })
+    # Probe optional local VLM runtimes & Browser CDP bridge (fast 250ms timeout)
+    import httpx
+    from .browser_dom import cdp_launch_tip, cdp_version_info
+    from .icon_matcher import list_templates
+
+    ollama_ok = False
+    ollama_models = ""
+    try:
+        r = httpx.get("http://127.0.0.1:11434/api/tags", timeout=0.25)
+        if r.status_code == 200:
+            ollama_ok = True
+            ms = [str(m.get("name", "")) for m in (r.json().get("models") or [])[:3]]
+            ollama_models = ", ".join(ms) if ms else "no models pulled"
+    except Exception:
+        pass
+    rows.append({
+        "name": "Local VLM · Ollama",
+        "ok": ollama_ok,
+        "detail": f"Online ({ollama_models})" if ollama_ok else "Offline (optional: ollama run qwen2.5vl:7b)",
+    })
+
+    lms_ok = False
+    try:
+        r = httpx.get("http://127.0.0.1:1234/v1/models", timeout=0.25)
+        lms_ok = r.status_code == 200
+    except Exception:
+        pass
+    rows.append({
+        "name": "Local VLM · LM Studio",
+        "ok": lms_ok,
+        "detail": "Online on 127.0.0.1:1234" if lms_ok else "Offline (optional local OpenAI server)",
+    })
+
+    cdp_info = cdp_version_info(port=cfg.cdp_port) if cfg.cdp_enabled else None
+    rows.append({
+        "name": f"Browser DOM Bridge (CDP :{cfg.cdp_port})",
+        "ok": bool(cdp_info),
+        "detail": f"Connected: {cdp_info.get('Browser', 'Chromium')}" if cdp_info else f"Standby — launch: {cdp_launch_tip(port=cfg.cdp_port)}",
+    })
+    rows.append({
+        "name": "Icon / Template Library",
+        "ok": cfg.enable_icon_matching,
+        "detail": f"{len(list_templates())} templates ready (pure Pillow NCC)" if cfg.enable_icon_matching else "Disabled",
+    })
     rows.append({
         "name": "MCP Server (Claude/Cursor/Codex)",
         "ok": True,

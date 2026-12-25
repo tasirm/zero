@@ -331,17 +331,23 @@ class ZeroPopover(QWidget):
         self.on_submit_task(txt)
 
     def _target_selected(self) -> None:
-        data = self.target_combo.currentData()
+        data = str(self.target_combo.currentData() or "")
         if not data:
             self.on_target_change("screen", "")
+        elif data == "__window_roi__":
+            self.on_target_change("window_roi", "")
+        elif data == "__virtual__":
+            self.on_target_change("virtual", "")
         else:
-            self.on_target_change("app", str(data))
+            self.on_target_change("app", data)
 
     def refresh_windows(self) -> None:
         cur = self.target_combo.currentData()
         self.target_combo.blockSignals(True)
         self.target_combo.clear()
         self.target_combo.addItem("Entire Screen", "")
+        self.target_combo.addItem("Active Window ROI", "__window_roi__")
+        self.target_combo.addItem("All Monitors (Virtual)", "__virtual__")
         seen: set[str] = set()
         for w in list_visible_windows():
             key = w.exe or w.title
@@ -401,7 +407,15 @@ class ZeroPopover(QWidget):
         self.speed_combo.blockSignals(False)
         self.rebuild_macros(cfg.macros)
         self.refresh_windows()
-        if cfg.target_app:
+        if cfg.capture_scope == "window_roi":
+            idx = self.target_combo.findData("__window_roi__")
+            if idx >= 0:
+                self.target_combo.setCurrentIndex(idx)
+        elif cfg.capture_scope == "virtual":
+            idx = self.target_combo.findData("__virtual__")
+            if idx >= 0:
+                self.target_combo.setCurrentIndex(idx)
+        elif cfg.target_app:
             idx = self.target_combo.findData(cfg.target_app)
             if idx >= 0:
                 self.target_combo.setCurrentIndex(idx)

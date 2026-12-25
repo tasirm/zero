@@ -27,7 +27,7 @@ import httpx
 
 from .capture import CapturedFrame, ScreenCapturer
 from .command_exec import CommandExecutor, parse_command_line
-from .config import AppConfig, load_app_notes, load_calibration_profiles, split_provider
+from .config import AppConfig, is_window_blocked, load_app_notes, load_calibration_profiles, split_provider
 from .credentials import get_key, has_key, scrub_secret
 from .providers import call_vision_provider
 from .screen_map import (
@@ -64,6 +64,7 @@ Respond with STRICT JSON ONLY (no markdown, no prose outside JSON):
 
 Allowed command lines:
 - click #N / double #N / type #N "text"   (ALWAYS PREFER #N when a matching box exists — 0 px error!)
+- click #D1 / type #D1 "text"   (when BROWSER_DOM_ELEMENTS lists #D*, executes directly via exact CSS selector!)
 - click <nx> <ny> [left|right|middle] [x2]   (normalized 0..1000 coords from the ruler grid)
 - double <nx> <ny>   (use for opening desktop icons or File Explorer drives/folders!)
 - move <nx> <ny>
@@ -403,6 +404,8 @@ class ZeroEngine:
         active_window_label: str,
         active_folder: str = "",
         dir_entries: Optional[list[str]] = None,
+        dom_els: Optional[list[SceneElement]] = None,
+        icon_els: Optional[list[SceneElement]] = None,
     ) -> str:
         fw = frame.width if frame else 0
         fh = frame.height if frame else 0
@@ -428,6 +431,14 @@ class ZeroEngine:
         if dir_entries:
             screen_lines.append("FOLDER_CONTENTS: " + ", ".join(dir_entries[:35]))
 
+        if dom_els and frame is not None:
+            dom_lines = []
+            for d in dom_els[:75]:
+                dnx = int(round((d.rect[0] - frame.origin_x) * 1000.0 / max(1, frame.phys_width)))
+                dny = int(round((d.rect[1] - frame.origin_y) * 1000.0 / max(1, frame.phys_height)))
+                dom_lines.append(f'#D{d.id} {d.role} "{d.text[:48]}" norm[{dnx},{dny}] sel={d.selector[:48]}')
+            screen_lines.append("BROWSER_DOM_ELEMENTS (exact CSS selector targets):\n" + "\n".join(dom_lines))
+
         if elements:
             scene_els: list[SceneElement] = []
             compact = []
@@ -445,6 +456,14 @@ class ZeroEngine:
             if scene_els:
                 screen_lines.append("SEMANTIC_SUMMARY:\n" + format_scene_summary(scene_els, active_folder=active_folder))
             screen_lines.append("UI_ELEMENTS (content-prioritized #N boxes on screenshot):\n" + "\n".join(compact))
+
+        if icon_els and frame is not None:
+            ic_lines = []
+            for ic in icon_els[:18]:
+                inx = int(round((ic.rect[0] - frame.origin_x) * 1000.0 / max(1, frame.phys_width)))
+                iny = int(round((ic.rect[1] - frame.origin_y) * 1000.0 / max(1, frame.phys_height)))
+                ic_lines.append(f'{ic.text} norm[{inx},{iny}] conf={ic.confidence:.2f}')
+            screen_lines.append("UNLABELED_ICON_BUTTONS:\n" + "\n".join(ic_lines))
 
         if ocr_els and frame is not None:
             lines_txt = []
@@ -551,22 +570,25 @@ class ZeroEngine:
                 self.on_event({"type": "computer.label.updated", "data": {"label": "Paused"}})
                 return
 
-            # 1) Capture
+            # 1) Capture (respects window_roi, auto_window_roi, and hands-off blocked_apps blackout)
             t_cap = time.monotonic()
             max_w = 0 if cfg.native_frame_capture else cfg.frame_max_width
+            scope = "app" if (cfg.capture_scope == "app" and cfg.target_app) else cfg.capture_scope
             frame = self.capturer.grab(
-                cfg.capture_scope if cfg.target_app else "screen",
+                scope,
                 cfg.target_app,
                 max_w,
                 cfg.jpeg_quality,
                 cfg.blackout_password_managers,
                 force_send=(step == 0),
+                blocked_apps=cfg.blocked_apps,
+                auto_window_roi=cfg.auto_window_roi,
             )
             capture_ms = round((time.monotonic() - t_cap) * 1000.0, 1)
             if frame is not None and frame.blacked_out_count > 0:
                 self.on_event({"type": "privacy.blackout", "count": frame.blacked_out_count})
 
-            # 2) Prioritize active popup / context menu HWND over parent window
+            # 2) Prioritize active popup / context menu HWND over parent window + Hands-off check
             t_uia = time.monotonic()
             elements: list[dict[str, Any]] = []
             fg_now = frontmost_window()
@@ -578,13 +600,19 @@ class ZeroEngine:
                 or getattr(self.executor, "last_user_hwnd", 0)
             )
             active_exe = (fg_now.exe if fg_now else "") or (frame.target_exe if frame else "")
-            active_label = (f"{fg_now.exe} — {fg_now.title[:60]}") if fg_now else "unknown"
+            active_title = (fg_now.title if fg_now else "") or (frame.target_title if frame else "")
+            active_label = (f"{active_exe} — {active_title[:60]}") if active_exe else "unknown"
             if popup_hwnd:
                 active_label += " [POPUP/MENU OPEN]"
+            if is_window_blocked(active_exe, active_title, cfg.blocked_apps):
+                self.on_event({"type": "say", "data": {"text": f"Hands-off blocklist paused actions in {active_exe}."}})
+                self.on_event({"type": "computer.label.updated", "data": {"label": "Paused"}})
+                return
             self._apply_per_app_calibration(active_exe, cfg)
 
             active_folder = ""
             dir_entries: list[str] = []
+            dom_els: list[SceneElement] = []
             if frame is not None and ax_hwnd:
                 self._seq += 1
                 ax = self.uia.scan_window(
@@ -599,26 +627,59 @@ class ZeroEngine:
                     active_folder = detect_explorer_folder_path(ax_hwnd)
                     if active_folder:
                         dir_entries = list_explorer_dir_entries(active_folder, limit=35)
+                if cfg.cdp_enabled and fg_now is not None and not popup_hwnd:
+                    try:
+                        from .browser_dom import is_browser_exe, scan_active_browser_dom
+
+                        if is_browser_exe(active_exe):
+                            dom_els, _ = scan_active_browser_dom(
+                                port=cfg.cdp_port,
+                                win_rect=fg_now.rect,
+                                active_title=active_title,
+                                start_id=1,
+                            )
+                    except Exception:
+                        dom_els = []
+            dom_by_id = {f"D{d.id}": d for d in dom_els}
             uia_ms = round((time.monotonic() - t_uia) * 1000.0, 1)
 
-            # 3) Offline OCR enrichment + Secret redaction before cloud upload
+            # 3) Offline OCR + Unlabeled Icon detection + Secret/PII redaction before cloud upload
             t_ocr = time.monotonic()
             ocr_els: list[SceneElement] = []
+            icon_els: list[SceneElement] = []
             annotated_jpeg = frame.jpeg if frame is not None else b""
             named_count = sum(1 for e in elements if (e.get("title") or "").strip())
             primary_spec = self._active_provider or cfg.provider
             vendor_now, _ = split_provider(primary_spec)
 
             if frame is not None:
-                if named_count < 15 and vendor_now != "fake":
+                if named_count < 15 and not dom_els and vendor_now != "fake":
                     try:
                         ocr_els = ocr_frame_to_elements(frame, include_words=False)
                     except Exception:
                         ocr_els = []
+                if cfg.enable_icon_matching and named_count < 20 and vendor_now != "fake":
+                    try:
+                        from .icon_matcher import detect_unlabeled_icon_candidates
+
+                        existing_rects = [
+                            (
+                                frame.origin_x + int(e["x"] * frame.phys_width / max(1, frame.width)),
+                                frame.origin_y + int(e["y"] * frame.phys_height / max(1, frame.height)),
+                                frame.origin_x + int((e["x"] + e["w"]) * frame.phys_width / max(1, frame.width)),
+                                frame.origin_y + int((e["y"] + e["h"]) * frame.phys_height / max(1, frame.height)),
+                            )
+                            for e in elements
+                        ] + [d.rect for d in dom_els] + [o.rect for o in ocr_els]
+                        icon_els = detect_unlabeled_icon_candidates(frame, existing_rects, max_items=14)
+                    except Exception:
+                        icon_els = []
                 upload_frame = frame
                 if vendor_now not in ("fake", "ollama", "lmstudio", "vllm", "local"):
                     try:
-                        clean_jpeg, redacted_count = redact_visible_secrets_from_jpeg(frame.jpeg)
+                        clean_jpeg, redacted_count = redact_visible_secrets_from_jpeg(
+                            frame.jpeg, redact_pii=cfg.redact_pii_in_ocr
+                        )
                         if redacted_count > 0:
                             upload_frame = CapturedFrame(**{**frame.__dict__, "jpeg": clean_jpeg})
                             self.on_event({"type": "privacy.blackout", "count": redacted_count})
@@ -633,7 +694,8 @@ class ZeroEngine:
             # 4) Vision LLM call (with cross-provider 429 failover!)
             t_llm = time.monotonic()
             prompt = self._build_prompt(
-                goal, mode, frame, elements, ocr_els, history, cfg, active_label, active_folder, dir_entries
+                goal, mode, frame, elements, ocr_els, history, cfg, active_label,
+                active_folder, dir_entries, dom_els=dom_els, icon_els=icon_els,
             )
             plan, err, used_provider = self._call_model_with_failover(
                 primary_spec, prompt, frame, annotated_jpeg, cfg, goal, mode
@@ -704,6 +766,33 @@ class ZeroEngine:
                 if m_el:
                     item["element"] = {"n": int(m_el.group(1))}
 
+                # Exact zero-vision-token Browser DOM execution for #D* refs!
+                if args and args[0].upper().startswith("#D") and args[0][1:].upper() in dom_by_id and mode == "drive":
+                    dom_el = dom_by_id[args[0][1:].upper()]
+                    t_exec = time.monotonic()
+                    from .browser_dom import cdp_click, cdp_fill
+
+                    if verb == "click":
+                        ok_d, msg_d = cdp_click(dom_el.selector, port=cfg.cdp_port, active_title=active_title)
+                    elif verb == "type" and len(args) >= 2:
+                        ok_d, msg_d = cdp_fill(dom_el.selector, " ".join(args[1:]).strip('"'), port=cfg.cdp_port, active_title=active_title)
+                    else:
+                        ok_d, msg_d = False, "unsupported_dom_verb"
+                    exec_ms = round((time.monotonic() - t_exec) * 1000.0, 1)
+                    if ok_d:
+                        self.on_event({
+                            "type": "client.action_executed",
+                            "line": line, "mode": mode, "ok": True, "error": "",
+                            "latency_ms": round((time.monotonic() - started_t) * 1000.0, 1),
+                            "source": f"DOM #{dom_el.id}", "verified": True,
+                            "sx": dom_el.cx, "sy": dom_el.cy,
+                            "timings": {"capture_ms": capture_ms, "uia_ms": uia_ms, "ocr_ms": ocr_ms, "llm_ms": llm_ms, "exec_ms": exec_ms},
+                        })
+                        history.append(f"{line} -> ok ({msg_d})")
+                        continue
+                    # Graceful fallback: aim physically at DOM bounding rect!
+                    line = f"click {int(round((dom_el.cx - frame.origin_x) * frame.width / max(1, frame.phys_width)))} {int(round((dom_el.cy - frame.origin_y) * frame.height / max(1, frame.phys_height)))}" if frame else line
+
                 t_exec = time.monotonic()
                 before_thumb = b""
                 should_verify = (
@@ -713,7 +802,7 @@ class ZeroEngine:
                     and split_provider(used_provider)[0] != "fake"
                 )
                 if should_verify:
-                    before_thumb = fast_screen_thumb()
+                    before_thumb = fast_screen_thumb(hwnd=ax_hwnd)
 
                 res = self.executor.execute(
                     item,
@@ -726,7 +815,7 @@ class ZeroEngine:
                 verified_change = True
                 if should_verify and res.get("ok") and before_thumb:
                     time.sleep(0.26)
-                    after_thumb = fast_screen_thumb()
+                    after_thumb = fast_screen_thumb(hwnd=ax_hwnd)
                     thresh = 0.35 if verb == "type" else 1.2
                     verified_change = screen_changed(before_thumb, after_thumb, threshold=thresh)
                     # SAFE gate: only retry click -> double on Explorer/Desktop items!

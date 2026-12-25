@@ -240,15 +240,23 @@ class AppConfig:
 
     # Mode & target
     mode: str = "drive"  # dry-run | background | drive | guide
-    capture_scope: str = "screen"  # screen | app (Private mode)
+    capture_scope: str = "screen"  # screen | window_roi | virtual | app (Private mode)
+    auto_window_roi: bool = False  # Auto-crop to active window when <70% of monitor area
     target_app: str = ""
     allow_drive_mode: bool = True
     dry_run_ghost_preview: bool = True
+
+    # Browser & Visual Intelligence
+    cdp_enabled: bool = True  # Opt-in loopback Chrome/Edge CDP bridge (127.0.0.1:9222)
+    cdp_port: int = 9222
+    enable_icon_matching: bool = True  # Pure-Pillow icon/template & unlabeled button detection
 
     # Safety & Privacy
     autonomous_mode: bool = True  # Skip ordinary permission prompts & act instantly
     confirmations: bool = False
     blackout_password_managers: bool = True
+    redact_pii_in_ocr: bool = False  # Optional: mask emails & phone numbers in cloud screenshots
+    blocked_apps: list[str] = field(default_factory=list)  # Hands-off exe/title substrings
     privacy_accepted_for: list[str] = field(default_factory=list)
     pointer_tolerance: str = "normal"  # normal | assistive
     pointer_offset_x: int = 0  # Fine-tune calibration offset (physical px)
@@ -337,6 +345,21 @@ class AppConfig:
         if not cfg.macros:
             cfg.macros = [dict(m) for m in DEFAULT_MACROS]
         return cfg
+
+
+def is_window_blocked(exe: str, title: str, blocked_apps: list[str]) -> bool:
+    """Return True if exe or window title matches any user-configured hands-off pattern."""
+    if not blocked_apps:
+        return False
+    exe_low = (exe or "").strip().lower()
+    title_low = (title or "").strip().lower()
+    for raw in blocked_apps:
+        pat = (raw or "").strip().lower()
+        if not pat:
+            continue
+        if pat in exe_low or pat in title_low:
+            return True
+    return False
 
 
 def append_history(entry: dict[str, Any], path: Path = HISTORY_FILE) -> None:

@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .config import CONFIG_DIR
-from .win_platform import find_target_windows, list_visible_windows, primary_screen_rect
+from .win_platform import find_target_windows, list_visible_windows, monitor_rect_for_window, primary_screen_rect
 
 NOTES_FILE = CONFIG_DIR / "notes.json"
 WORKSPACES_FILE = CONFIG_DIR / "workspaces.json"
@@ -211,8 +211,8 @@ def undo_organize_downloads(undo_file: Path = ORGANIZE_UNDO_FILE) -> tuple[int, 
 def snap_window(hwnd: int, position: str) -> bool:
     if not hwnd or os.name != "nt":
         return False
-    x, y, w, h = primary_screen_rect()
-    usable_h = max(200, h - 48)  # leave taskbar room
+    x, y, w, h = monitor_rect_for_window(hwnd, work_area=True)
+    usable_h = max(200, h)  # rcWork already excludes taskbar height!
     SW_RESTORE = 9
     SW_MAXIMIZE = 3
     user32 = ctypes.windll.user32

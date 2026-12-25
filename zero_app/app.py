@@ -42,6 +42,7 @@ from .neural_tts import NeuralTTS
 from .overlay import CompanionOverlay
 from .popover import ZeroPopover
 from .power_guard import PowerGuard
+from .local_router import is_followup_fresh, parse_local_intent
 from .quota import QuotaGuard
 from .remote_server import PhoneRemoteServer
 from .routines import RoutineStore
@@ -60,6 +61,7 @@ from .win_platform import (
     focus_window,
     frontmost_window,
     launch_windows_app,
+    monitor_rect_for_window,
     primary_screen_rect,
     set_windows_autostart,
 )
@@ -167,7 +169,8 @@ class ZeroController:
         self.screen_map_overlay = ScreenMapOverlay(
             on_selected=lambda el, assertion: self.popover.add_step(
                 f"📌 Copied #{el.id} [{el.source}] {el.text[:28]} @ ({el.cx}, {el.cy})", "#D2F56A"
-            )
+            ),
+            on_action=self._on_map_element_action,
         )
 
         # UI components (overlay stays HIDDEN when idle — zero click interference!)
@@ -205,12 +208,21 @@ class ZeroController:
         self.popover.apply_config(self.cfg)
         self._refresh_quota_ui()
 
-        # System Tray
+        # System Tray (with quick Map, Always-Listen, and Mode actions)
         self.tray = QSystemTrayIcon(make_app_icon("idle"), self.qt_app)
         self.tray.setToolTip("Zero by Tasir (@tasirm) — Desktop AI Agent · Click to open")
         tray_menu = QMenu()
         tray_menu.addAction("Open Zero", self.toggle_popover_visible)
+        tray_menu.addAction("Inspect Screen Map (Ctrl+Shift+M)", self.inspect_screen_map)
         tray_menu.addAction("Stop Task (Esc×2)", self.stop_all)
+        tray_menu.addSeparator()
+        mode_menu = tray_menu.addMenu("Mode")
+        for mid, mlabel in (("dry-run", "Dry-run"), ("guide", "Guide"), ("background", "Background"), ("drive", "Drive")):
+            mode_menu.addAction(mlabel, lambda m=mid: self.set_mode(m))
+        self._tray_listen_action = tray_menu.addAction(
+            "Pause Always-Listening" if self.cfg.always_listening else "Enable Always-Listening",
+            lambda: self.set_always_listening(not self.cfg.always_listening),
+        )
         tray_menu.addSeparator()
         tray_menu.addAction("Settings & API Keys...", lambda: self.open_settings(0))
         tray_menu.addAction("About Zero...", lambda: self.open_settings(7))
@@ -373,6 +385,10 @@ class ZeroController:
         self.popover.apply_config(self.cfg)
         if app_exe:
             self.popover.add_step(f"Private Mode → {app_exe}", "#34C77B")
+        elif scope == "window_roi":
+            self.popover.add_step("Scope → Active Window ROI", "#38BDF8")
+        elif scope == "virtual":
+            self.popover.add_step("Scope → All Monitors (Virtual Desktop)", "#38BDF8")
         else:
             self.popover.add_step("Scope → Entire Screen", "#98A1B3")
 
@@ -409,6 +425,10 @@ class ZeroController:
             self.popover.add_step("👂 Always Listening OFF", "#98A1B3")
             self.overlay.set_state("idle")
         self.popover.apply_config(self.cfg)
+        if hasattr(self, "_tray_listen_action"):
+            self._tray_listen_action.setText(
+                "Pause Always-Listening" if self.cfg.always_listening else "Enable Always-Listening"
+            )
 
     def set_speed_mode(self, speed: str) -> None:
         profiles = {
@@ -683,15 +703,40 @@ class ZeroController:
                 self.popover.add_step("No recent actions to save yet.", "#F5A623")
             return
 
-        # 0.88) FOLLOW-UP TARGET MEMORY: "open it" / "click it" / "double click it" / "right click it"
-        if self._last_located and low_txt in (
-            "open it", "click it", "double click it", "double-click it", "press it", "right click it", "select it",
-        ):
+        # 0.88) FOLLOW-UP TARGET MEMORY via local_router freshness check
+        intent = parse_local_intent(text)
+        if intent and intent.kind == "icon_action":
+            icon_name = str(intent.args["name"])
+            do_click = bool(intent.args.get("click"))
+            frame_ic = self.capturer.grab(
+                "screen", "", self.cfg.frame_max_width, self.cfg.jpeg_quality,
+                self.cfg.blackout_password_managers, force_send=True, blocked_apps=self.cfg.blocked_apps,
+            )
+            if frame_ic is not None:
+                from .icon_matcher import match_named_template
+
+                ihit = match_named_template(frame_ic, icon_name, threshold=0.62)
+                if ihit:
+                    irect, iscore = ihit
+                    if do_click and self.cfg.mode == "drive":
+                        cx, cy = (irect[0] + irect[2]) // 2, (irect[1] + irect[3]) // 2
+                        if self.popover.isVisible():
+                            self.popover.hide()
+                            time.sleep(0.05)
+                        self.drive.click(cx, cy)
+                        self.overlay.handle_overlay_event({"kind": "reticle", "x": cx, "y": cy, "label": f"icon:{icon_name}", "color": "#FB7185", "ttl_ms": 1800})
+                        self.popover.add_step(f"⚡ Clicked icon:{icon_name} @ ({cx},{cy}) conf={iscore:.2f} · 0 API", "#34C77B")
+                    else:
+                        self._draw_point_guide(f"icon:{icon_name}", irect, f"Icon ({iscore:.2f})", "#FB7185")
+                    self.quota.record_request(self._active_provider, instant=True)
+                    self._refresh_quota_ui()
+                    return
+
+        if self._last_located and intent and intent.kind == "followup":
             fg_now = frontmost_window()
             cur_hwnd = (fg_now.hwnd if fg_now and fg_now.pid != os.getpid() and fg_now.hwnd else 0) or self._last_user_hwnd
-            age_s = time.monotonic() - float(self._last_located.get("ts", 0.0))
-            loc_hwnd = int(self._last_located.get("hwnd", 0))
-            if age_s > 60.0 or (loc_hwnd and cur_hwnd and cur_hwnd != loc_hwnd):
+            fresh, _reason = is_followup_fresh(self._last_located, cur_hwnd)
+            if not fresh:
                 self._last_located = None
                 self.popover.add_step("↻ Previous highlighted target expired — locate it again first.", "#F5A623")
                 return
@@ -717,11 +762,7 @@ class ZeroController:
                 return
 
         # 0.89) ZERO-API EXPLORER CONTEXT SHORTCUTS
-        if low_txt in (
-            "open terminal here", "open powershell here", "open cmd here",
-            "open in vs code", "open in vscode", "open folder in vs code", "open folder in vscode",
-            "copy folder path", "copy current folder path", "copy path",
-        ):
+        if intent and intent.kind == "explorer_shortcut":
             if self._run_explorer_shortcut(low_txt, text):
                 return
 
@@ -975,14 +1016,14 @@ class ZeroController:
             "hwnd": int(target_hwnd or self._last_user_hwnd or 0),
         }
         self.memory.record(f"locate {name}", f"Found {name} @ ({cx},{cy}) via {source}")
-        _, _, sw, sh = primary_screen_rect()
-        start_x = sw // 2
-        start_y = max(140, sh // 2 - 40)
+        mx, my, mw, mh = monitor_rect_for_window(target_hwnd) if target_hwnd else primary_screen_rect()
+        start_x = mx + mw // 2
+        start_y = my + max(140, mh // 2 - 40)
         msg = f'Found "{name}" ({source} · {cx}, {cy}). Say "open it" to open.'
         self.overlay.handle_overlay_event({"kind": "clear"})
         self.overlay.handle_overlay_event({"kind": "highlight", "rect": rect, "label": name, "color": color, "ttl_ms": 9500})
         self.overlay.handle_overlay_event({"kind": "reticle", "x": cx, "y": cy, "label": f"{name} ({cx},{cy})", "color": color, "ttl_ms": 9500})
-        self.overlay.handle_overlay_event({"kind": "arrow", "x1": start_x, "y1": start_y, "x2": cx, "y2": max(10, rect[1] - 6), "label": name, "color": color, "ttl_ms": 9500})
+        self.overlay.handle_overlay_event({"kind": "arrow", "x1": start_x, "y1": start_y, "x2": cx, "y2": max(my + 10, rect[1] - 6), "label": name, "color": color, "ttl_ms": 9500})
         self.overlay.handle_overlay_event({"kind": "move_companion", "x": cx, "y": cy, "label": name, "ghost": False})
         self.overlay.handle_overlay_event({"kind": "answer", "label": msg, "ttl_ms": 9500})
         self.popover.add_step(f"🎯 {name} @ ({cx}, {cy}) · {source}", "#34C77B")
@@ -990,7 +1031,65 @@ class ZeroController:
         if self.cfg.speak_replies:
             self.tts.speak(f"Found {name} right here.", rate=self.cfg.tts_rate)
 
+    def _on_map_element_action(self, el: Any, verb: str) -> None:
+        """Execute direct click/double/right from ScreenMapOverlay (zero vision tokens!)."""
+        if el.source == "dom" and el.selector and verb == "click" and self.cfg.cdp_enabled:
+            from .browser_dom import cdp_click
+
+            ok, _msg = cdp_click(el.selector, port=self.cfg.cdp_port)
+            if ok:
+                self.popover.add_step(f"⚡ DOM click #{el.id} ({el.selector[:36]}) · 0 API", "#A78BFA")
+                return
+        if self.cfg.mode != "drive":
+            self.overlay.handle_overlay_event({"kind": "reticle", "x": el.cx, "y": el.cy, "label": el.text[:28], "color": "#38BDF8", "ttl_ms": 2500})
+            self.popover.add_step(f"Map highlighted #{el.id} @ ({el.cx}, {el.cy}) (switch to Drive to click)", "#38BDF8")
+            return
+        if self.popover.isVisible():
+            self.popover.hide()
+            time.sleep(0.04)
+        self.drive.click(el.cx, el.cy, button="right" if verb == "right" else "left", count=2 if verb == "double" else 1)
+        self.overlay.handle_overlay_event({"kind": "reticle", "x": el.cx, "y": el.cy, "label": el.text[:28], "color": "#34D399", "ttl_ms": 1800})
+        self.popover.add_step(f"⚡ Map {verb} #{el.id} [{el.source}] @ ({el.cx}, {el.cy}) · 0 API", "#34C77B")
+        append_history({"mode": "drive", "line": f"{verb} {el.cx} {el.cy}", "text": f"map {verb} {el.text[:30]}", "sx": el.cx, "sy": el.cy, "source": el.source, "status": "ok"})
+
     def _locate_single_pass(self, clean_q: str, target_hwnd: int) -> bool:
+        from .screen_map import build_scene_map, match_elements, resolve_spatial_query
+
+        # 0. Relative spatial queries ("button next to Email", "item below Downloads")
+        fg = frontmost_window()
+        if any(k in clean_q.lower() for k in ("next to", "beside", "right of", "left of", "below", "under", "above")):
+            frame_sp = self.capturer.grab(
+                "screen", "", self.cfg.frame_max_width, self.cfg.jpeg_quality,
+                self.cfg.blackout_password_managers, force_send=True, blocked_apps=self.cfg.blocked_apps,
+            )
+            els_sp = build_scene_map(
+                self.uia, frame_sp, active_hwnd=target_hwnd,
+                include_desktop=True, include_taskbar=True, include_ocr=True,
+                include_dom=self.cfg.cdp_enabled, cdp_port=self.cfg.cdp_port,
+                active_exe=(fg.exe if fg else ""), active_title=(fg.title if fg else ""),
+                active_rect=(fg.rect if fg else None), include_icons=self.cfg.enable_icon_matching,
+            )
+            sp_hit = resolve_spatial_query(els_sp, clean_q)
+            if sp_hit:
+                el = sp_hit[1]
+                self._draw_point_guide(el.text[:48], el.rect, f"Spatial {el.source}", "#A78BFA", target_hwnd=target_hwnd)
+                return True
+
+        # 1. Exact Browser DOM lookup via loopback CDP (when active window is Chromium/Edge)
+        if self.cfg.cdp_enabled and fg is not None:
+            try:
+                from .browser_dom import is_browser_exe, scan_active_browser_dom
+
+                if is_browser_exe(fg.exe):
+                    dom_els, _ = scan_active_browser_dom(port=self.cfg.cdp_port, win_rect=fg.rect, active_title=fg.title)
+                    dhits = match_elements(dom_els, clean_q, min_score=55)
+                    if dhits:
+                        el = dhits[0][1]
+                        self._draw_point_guide(el.text[:48], el.rect, f"DOM {el.role}", "#A78BFA", target_hwnd=target_hwnd)
+                        return True
+            except Exception:
+                pass
+
         if target_hwnd:
             hit_u = self.uia.find_element_by_name(target_hwnd, clean_q)
             if hit_u:
@@ -1008,9 +1107,12 @@ class ZeroController:
             self._draw_point_guide(tb_name, hit_tb["rect"], "Taskbar", "#38BDF8", target_hwnd=target_hwnd)
             return True
 
-        frame = self.capturer.grab("screen", "", self.cfg.frame_max_width, self.cfg.jpeg_quality, self.cfg.blackout_password_managers, force_send=True)
+        frame = self.capturer.grab(
+            "screen", "", self.cfg.frame_max_width, self.cfg.jpeg_quality,
+            self.cfg.blackout_password_managers, force_send=True, blocked_apps=self.cfg.blocked_apps,
+        )
         if frame is not None:
-            from .screen_map import match_elements, ocr_frame_to_elements
+            from .screen_map import ocr_frame_to_elements
 
             ocr_els = ocr_frame_to_elements(frame, include_words=True)
             matches = match_elements(ocr_els, clean_q, min_score=55)
@@ -1045,8 +1147,8 @@ class ZeroController:
             for _step in range(3):
                 if self._cancel_event.is_set():
                     break
-                _, _, sw, sh = primary_screen_rect()
-                self.drive.scroll(sw // 2, sh // 2, dx=0, dy=-6)
+                mx, my, mw, mh = monitor_rect_for_window(target_hwnd)
+                self.drive.scroll(mx + mw // 2, my + mh // 2, dx=0, dy=-6)
                 time.sleep(0.32)
                 if self._locate_single_pass(clean_q, target_hwnd):
                     return True
@@ -1073,9 +1175,16 @@ class ZeroController:
                 or (fg.hwnd if fg and fg.pid != os.getpid() and fg.hwnd else 0)
                 or self._last_user_hwnd
             )
-            frame = self.capturer.grab("screen", "", self.cfg.frame_max_width, self.cfg.jpeg_quality, self.cfg.blackout_password_managers, force_send=True)
+            frame = self.capturer.grab(
+                "screen", "", self.cfg.frame_max_width, self.cfg.jpeg_quality,
+                self.cfg.blackout_password_managers, force_send=True, blocked_apps=self.cfg.blocked_apps,
+            )
             elements = build_scene_map(
-                self.uia, frame, active_hwnd=target_hwnd, include_desktop=True, include_taskbar=True, include_ocr=True
+                self.uia, frame, active_hwnd=target_hwnd,
+                include_desktop=True, include_taskbar=True, include_ocr=True,
+                include_dom=self.cfg.cdp_enabled, cdp_port=self.cfg.cdp_port,
+                active_exe=(fg.exe if fg else ""), active_title=(fg.title if fg else ""),
+                active_rect=(fg.rect if fg else None), include_icons=self.cfg.enable_icon_matching,
             )
             folder = detect_explorer_folder_path(target_hwnd) if (not popup_hwnd and fg and "explorer" in (fg.exe or "").lower()) else ""
             summary = format_scene_summary(elements, active_folder=folder, max_per_group=10)
@@ -1085,8 +1194,8 @@ class ZeroController:
         threading.Thread(target=_worker, name="ZeroInventory", daemon=True).start()
 
     def inspect_screen_map(self) -> None:
-        """Launch interactive click-to-inspect Screen Map overlay for all UIA/Desktop/Taskbar/OCR elements."""
-        self.popover.add_step("🗺 Scanning all visible UIA + Desktop + Taskbar + OCR elements...", "#38BDF8")
+        """Launch interactive click-to-inspect & click-to-act Screen Map overlay (DOM + UIA + Desktop + Taskbar + OCR + Icon)."""
+        self.popover.add_step("🗺 Scanning DOM + UIA + Desktop + Taskbar + OCR + Icons...", "#38BDF8")
 
         def _worker():
             from .screen_map import build_scene_map
@@ -1097,7 +1206,10 @@ class ZeroController:
                 or (fg.hwnd if fg and fg.pid != os.getpid() and fg.hwnd else 0)
                 or self._last_user_hwnd
             )
-            frame = self.capturer.grab("screen", "", self.cfg.frame_max_width, self.cfg.jpeg_quality, self.cfg.blackout_password_managers, force_send=True)
+            frame = self.capturer.grab(
+                "screen", "", self.cfg.frame_max_width, self.cfg.jpeg_quality,
+                self.cfg.blackout_password_managers, force_send=True, blocked_apps=self.cfg.blocked_apps,
+            )
             elements = build_scene_map(
                 self.uia,
                 frame,
@@ -1105,11 +1217,20 @@ class ZeroController:
                 include_desktop=True,
                 include_taskbar=True,
                 include_ocr=True,
+                include_dom=self.cfg.cdp_enabled,
+                cdp_port=self.cfg.cdp_port,
+                active_exe=(fg.exe if fg else ""),
+                active_title=(fg.title if fg else ""),
+                active_rect=(fg.rect if fg else None),
+                include_icons=self.cfg.enable_icon_matching,
             )
-            counts: dict[str, int] = {"uia": 0, "desktop": 0, "taskbar": 0, "ocr": 0}
+            counts: dict[str, int] = {"dom": 0, "uia": 0, "desktop": 0, "taskbar": 0, "ocr": 0, "icon": 0}
             for el in elements:
                 counts[el.source] = counts.get(el.source, 0) + 1
-            summary = f"Map: {len(elements)} items (UIA {counts['uia']} · Desktop {counts['desktop']} · Taskbar {counts['taskbar']} · OCR {counts['ocr']})"
+            summary = (
+                f"Map: {len(elements)} (DOM {counts['dom']} · UIA {counts['uia']} · "
+                f"Desk {counts['desktop']} · TB {counts['taskbar']} · OCR {counts['ocr']} · Icon {counts['icon']})"
+            )
             self.bridge.screen_map_ready.emit(elements, summary)
             self.bridge.say_event.emit(summary)
 
@@ -1426,6 +1547,7 @@ class ZeroController:
                 remote_url=self.remote.url,
                 routines_list=self.routines.list_names(),
                 on_test_calibration=self.test_pointer_calibration,
+                on_rerun_task=self.submit_task,
             )
             dlg.exec()
         except Exception as exc:
@@ -1445,6 +1567,10 @@ class ZeroController:
         self.hooks.talk_hotkey = self.cfg.talk_hotkey
         self.hooks.toggle_popover_hotkey = self.cfg.toggle_popover_hotkey
         self.popover.apply_config(self.cfg)
+        if hasattr(self, "_tray_listen_action"):
+            self._tray_listen_action.setText(
+                "Pause Always-Listening" if self.cfg.always_listening else "Enable Always-Listening"
+            )
         self._refresh_quota_ui()
 
         # Update autostart entry

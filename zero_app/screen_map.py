@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Optional
@@ -36,10 +37,13 @@ from .capture import CapturedFrame
 @dataclass
 class SceneElement:
     id: int
-    source: str  # "uia" | "desktop" | "taskbar" | "ocr"
+    source: str  # "dom" | "uia" | "desktop" | "taskbar" | "ocr" | "icon"
     role: str
     text: str
     rect: tuple[int, int, int, int]  # physical px (x1, y1, x2, y2)
+    confidence: float = 1.0
+    selector: str = ""
+    tab_url: str = ""
 
     @property
     def cx(self) -> int:
@@ -62,9 +66,32 @@ _SECRET_PATTERNS = re.compile(
     r"nvap[il1][\-\u2013\u2014][0-9A-Za-z\-_]{20,}|"
     r"gh[pousr]_[0-9A-Za-z]{20,}|"
     r"xox[baprs][\-\u2013\u2014][0-9A-Za-z\-]{18,}|"
-    r"AK[Il1]A[0-9A-Z]{16})",
+    r"AK[Il1]A[0-9A-Z]{16}|"
+    r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{6,})",
     re.I,
 )
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
+_PHONE_RE = re.compile(r"^\+?\d[\d\-\(\)\s]{7,}\d$")
+_AUTH_HDR_WORDS = {"bearer", "authorization:", "authorization", "token:"}
+_SOURCE_PRIORITY = {"dom": 6, "uia": 5, "desktop": 4, "taskbar": 3, "ocr": 2, "icon": 1}
+
+
+def is_luhn_valid(raw_text: str) -> bool:
+    """Return True if digits extracted from raw_text form a Luhn-valid payment card number (13–19 digits)."""
+    digits = [int(ch) for ch in (raw_text or "") if ch.isdigit()]
+    if not (13 <= len(digits) <= 19):
+        return False
+    # Reject monotonous dummy strings like 0000...
+    if len(set(digits)) <= 1:
+        return False
+    checksum = 0
+    for idx, d in enumerate(reversed(digits)):
+        if idx % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        checksum += d
+    return (checksum % 10) == 0
 
 
 def box_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
@@ -109,15 +136,25 @@ def score_text_match(text: str, query: str) -> int:
         hits = sum(1 for tok in q_tokens if tok in t_tokens or any(tok in tt for tt in t_tokens))
         if hits >= max(1, len(q_tokens) - 1) and len(q_tokens) > 1:
             return int(40 * hits / len(q_tokens))
+    # Fuzzy typo-tolerant fallback (e.g. "Downlaods" -> "Downloads", "Setings" -> "Settings")
+    if len(q_norm) >= 4 and len(t_norm) <= len(q_norm) * 3:
+        ratio = SequenceMatcher(None, q_norm, t_norm).ratio()
+        if ratio >= 0.78:
+            return int(round(36 + (ratio - 0.78) * 140))
+        for word in t_norm.split():
+            if len(word) >= 4:
+                wr = SequenceMatcher(None, q_norm, word).ratio()
+                if wr >= 0.80:
+                    return int(round(36 + (wr - 0.80) * 130))
     return 0
 
 
 def dedupe_elements(elements: list[SceneElement], iou_threshold: float = 0.72) -> list[SceneElement]:
-    """Deduplicate overlapping boxes while keeping higher-priority sources (uia > desktop > taskbar > ocr)."""
-    prio = {"uia": 4, "desktop": 3, "taskbar": 2, "ocr": 1}
+    """Deduplicate overlapping boxes keeping highest-priority sources (dom > uia > desktop > taskbar > ocr > icon),
+    and boost confidence when a second layer corroborates the same label."""
     ordered = sorted(
         elements,
-        key=lambda e: (prio.get(e.source, 0), 1 if e.text.strip() else 0, -e.area),
+        key=lambda e: (_SOURCE_PRIORITY.get(e.source, 0), 1 if e.text.strip() else 0, e.confidence, -e.area),
         reverse=True,
     )
     kept: list[SceneElement] = []
@@ -125,10 +162,14 @@ def dedupe_elements(elements: list[SceneElement], iou_threshold: float = 0.72) -
         duplicate = False
         for existing in kept:
             if box_iou(cand.rect, existing.rect) >= iou_threshold:
-                if (
-                    cand.text.strip().lower() == existing.text.strip().lower()
-                    or prio.get(existing.source, 0) >= prio.get(cand.source, 0)
-                ):
+                c_txt = cand.text.strip().lower()
+                e_txt = existing.text.strip().lower()
+                if c_txt and e_txt and (c_txt == e_txt or c_txt in e_txt or e_txt in c_txt):
+                    if cand.source != existing.source:
+                        existing.confidence = min(1.0, round(existing.confidence + 0.08, 3))
+                    duplicate = True
+                    break
+                if _SOURCE_PRIORITY.get(existing.source, 0) >= _SOURCE_PRIORITY.get(cand.source, 0):
                     duplicate = True
                     break
         if not duplicate:
@@ -145,19 +186,108 @@ def match_elements(elements: list[SceneElement], query: str, min_score: int = 40
         sc = score_text_match(el.text, query)
         if sc >= min_score:
             scored.append((sc, el))
-    prio = {"uia": 4, "desktop": 3, "taskbar": 2, "ocr": 1}
-    scored.sort(key=lambda pair: (pair[0], prio.get(pair[1].source, 0), -len(pair[1].text)), reverse=True)
+    scored.sort(
+        key=lambda pair: (pair[0], _SOURCE_PRIORITY.get(pair[1].source, 0), pair[1].confidence, -len(pair[1].text)),
+        reverse=True,
+    )
     return scored
+
+
+_SPATIAL_RE = re.compile(
+    r"^(?:the\s+|first\s+|nearest\s+)?(.+?)\s+(next\s+to|beside|to\s+the\s+right\s+of|right\s+of|to\s+the\s+left\s+of|left\s+of|below|under|underneath|above|over)\s+(?:the\s+)?(.+)$",
+    re.I,
+)
+
+
+def resolve_spatial_query(
+    elements: list[SceneElement],
+    query: str,
+    min_anchor_score: int = 50,
+) -> Optional[tuple[int, SceneElement]]:
+    """Resolve relative spatial queries like 'button next to Email' or 'first item below Downloads'."""
+    m = _SPATIAL_RE.match((query or "").strip().strip('"').strip("'").rstrip("?.!"))
+    if not m:
+        return None
+    target_desc = m.group(1).strip().lower()
+    rel = re.sub(r"\s+", " ", m.group(2).strip().lower())
+    anchor_desc = m.group(3).strip()
+
+    anchors = match_elements(elements, anchor_desc, min_score=min_anchor_score)
+    if not anchors:
+        return None
+    anchor = anchors[0][1]
+    acx, acy = anchor.cx, anchor.cy
+
+    role_hints = {
+        "button": ("button", "icon_button"),
+        "btn": ("button", "icon_button"),
+        "input": ("input", "edit", "textarea", "textbox"),
+        "box": ("input", "edit", "textarea", "textbox", "combobox"),
+        "field": ("input", "edit", "textarea", "textbox"),
+        "checkbox": ("checkbox", "switch"),
+        "toggle": ("checkbox", "switch"),
+        "link": ("link", "hyperlink"),
+        "tab": ("tab", "tabitem"),
+        "icon": ("icon_button", "desktop_icon", "taskbar"),
+        "item": ("listitem", "treeitem", "dataitem", "desktop_icon"),
+        "folder": ("listitem", "treeitem", "dataitem", "desktop_icon"),
+        "file": ("listitem", "treeitem", "dataitem", "desktop_icon"),
+    }
+    want_roles = role_hints.get(target_desc, ())
+
+    candidates: list[tuple[float, SceneElement]] = []
+    for el in elements:
+        if el is anchor or el.id == anchor.id:
+            continue
+        dx = el.cx - acx
+        dy = el.cy - acy
+        # Directional filtering
+        if rel in ("right of", "to the right of") and dx <= 8:
+            continue
+        if rel in ("left of", "to the left of") and dx >= -8:
+            continue
+        if rel in ("below", "under", "underneath") and dy <= 8:
+            continue
+        if rel in ("above", "over") and dy >= -8:
+            continue
+        if rel in ("next to", "beside"):
+            if abs(dy) > max(48, (anchor.rect[3] - anchor.rect[1]) * 1.8):
+                continue
+            dist = (dx * dx + (dy * 2.0) ** 2) ** 0.5
+        elif rel in ("right of", "to the right of", "left of", "to the left of"):
+            dist = (abs(dx) + abs(dy) * 2.2)
+        else:
+            dist = (abs(dy) + abs(dx) * 1.8)
+
+        role_ok = True
+        if want_roles:
+            role_ok = (el.role or "").lower() in want_roles
+        elif target_desc not in ("element", "thing", "control", "option"):
+            role_ok = score_text_match(el.text, target_desc) >= 45
+        if not role_ok:
+            continue
+        # Mild bonus for higher-precision sources
+        adj_dist = dist - _SOURCE_PRIORITY.get(el.source, 0) * 6.0
+        candidates.append((adj_dist, el))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0])
+    return (88, candidates[0][1])
 
 
 def classify_element_group(el: SceneElement) -> str:
     """Classify a SceneElement into a semantic category for screen understanding."""
+    if el.source == "dom":
+        return "dom"
     if el.source == "desktop":
         return "desktop"
     if el.source == "taskbar":
         return "taskbar"
     if el.source == "ocr":
         return "ocr"
+    if el.source == "icon":
+        return "icons"
     role = (el.role or "").lower()
     if role in ("listitem", "treeitem", "dataitem"):
         return "files"
@@ -173,11 +303,13 @@ def format_scene_summary(
     active_folder: str = "",
     max_per_group: int = 12,
 ) -> str:
-    """Human-readable & VLM-friendly summary of what files, options, and controls are on screen."""
+    """Human-readable & VLM-friendly summary of what files, options, DOM controls, icons & text are on screen."""
     groups: dict[str, list[str]] = {
+        "dom": [],
         "files": [],
         "options": [],
         "controls": [],
+        "icons": [],
         "desktop": [],
         "taskbar": [],
         "ocr": [],
@@ -195,9 +327,11 @@ def format_scene_summary(
     if active_folder:
         parts.append(f"Open folder: {active_folder}")
     labels = [
+        ("dom", "Browser DOM controls"),
         ("files", "Files / Folders / Drives"),
         ("options", "Tabs / Menu options"),
         ("controls", "Buttons / Inputs"),
+        ("icons", "Unlabeled icons"),
         ("desktop", "Desktop icons"),
         ("taskbar", "Taskbar"),
         ("ocr", "Visible text (OCR)"),
@@ -508,17 +642,50 @@ def ocr_image_lines(
                 pass
 
 
-def redact_visible_secrets_from_jpeg(jpeg_bytes: bytes) -> tuple[bytes, int]:
-    """Mask visible API keys/tokens detected by offline OCR before sending a screenshot to cloud AI."""
+def find_secret_rects_in_ocr_lines(
+    lines: list[dict[str, Any]],
+    redact_pii: bool = False,
+) -> list[tuple[int, int, int, int]]:
+    """Return bounding rects of sensitive tokens (API keys, Bearer/Auth headers, JWT, Luhn CC, optional PII)."""
+    rects: list[tuple[int, int, int, int]] = []
+    for ln in lines:
+        words = ln.get("words") or []
+        prev_was_auth = False
+        # Also detect multi-word Luhn credit card numbers on a line
+        line_text = str(ln.get("text") or "")
+        line_digits_only = re.sub(r"[\s\-]", "", line_text)
+        card_groups = [m.group(0) for m in re.finditer(r"(?:\d[\s\-]?){13,19}", line_text) if is_luhn_valid(m.group(0))]
+        if card_groups or (line_digits_only.isdigit() and is_luhn_valid(line_digits_only)):
+            # Redact numeric words belonging to card numbers
+            for w in words:
+                wt = str(w.get("t") or "")
+                if sum(ch.isdigit() for ch in wt) >= 4:
+                    rects.append((int(w["x1"]), int(w["y1"]), int(w["x2"]), int(w["y2"])))
+
+        for w in words:
+            wt = str(w.get("t") or "").strip()
+            wt_low = wt.lower()
+            box = (int(w["x1"]), int(w["y1"]), int(w["x2"]), int(w["y2"]))
+            if _SECRET_PATTERNS.search(wt) or is_luhn_valid(wt):
+                rects.append(box)
+                prev_was_auth = False
+                continue
+            if prev_was_auth and len(wt) >= 10:
+                rects.append(box)
+                prev_was_auth = False
+                continue
+            prev_was_auth = wt_low in _AUTH_HDR_WORDS
+            if redact_pii and (_EMAIL_RE.search(wt) or _PHONE_RE.match(wt)):
+                rects.append(box)
+    return rects
+
+
+def redact_visible_secrets_from_jpeg(jpeg_bytes: bytes, redact_pii: bool = False) -> tuple[bytes, int]:
+    """Mask visible API keys, Bearer/JWT tokens, Luhn cards (and optional PII) detected by offline OCR."""
     if not jpeg_bytes:
         return jpeg_bytes, 0
     lines = ocr_image_lines(jpeg_bytes, timeout_s=5.0)
-    rects: list[tuple[int, int, int, int]] = []
-    for ln in lines:
-        for w in ln.get("words") or []:
-            wt = str(w.get("t") or "")
-            if _SECRET_PATTERNS.search(wt):
-                rects.append((int(w["x1"]), int(w["y1"]), int(w["x2"]), int(w["y2"])))
+    rects = find_secret_rects_in_ocr_lines(lines, redact_pii=redact_pii)
     if not rects:
         return jpeg_bytes, 0
     try:
@@ -571,10 +738,34 @@ def build_scene_map(
     include_desktop: bool = True,
     include_taskbar: bool = True,
     include_ocr: bool = False,
+    include_dom: bool = True,
+    cdp_port: int = 9222,
+    active_exe: str = "",
+    active_title: str = "",
+    active_rect: Optional[tuple[int, int, int, int]] = None,
+    include_icons: bool = False,
 ) -> list[SceneElement]:
-    """Build a unified, deduplicated pixel-accurate map of all visible screen elements."""
+    """Build a unified, deduplicated pixel-accurate map of DOM + UIA + Desktop + Taskbar + OCR + Icon elements."""
     collected: list[SceneElement] = []
     next_id = 1
+
+    # 1. Browser DOM via loopback CDP (highest precision when enabled & active window is a Chromium browser)
+    if include_dom and (not active_exe or "chrome" in active_exe.lower() or "edge" in active_exe.lower() or "brave" in active_exe.lower()):
+        try:
+            from .browser_dom import is_browser_exe, scan_active_browser_dom
+
+            if not active_exe or is_browser_exe(active_exe):
+                dom_els, _ = scan_active_browser_dom(
+                    port=cdp_port,
+                    win_rect=active_rect,
+                    active_title=active_title,
+                    start_id=next_id,
+                )
+                if dom_els:
+                    collected.extend(dom_els)
+                    next_id += len(dom_els)
+        except Exception:
+            pass
 
     if frame is not None and active_hwnd:
         ax = uia.scan_window(
@@ -596,6 +787,7 @@ def build_scene_map(
                     role=str(el.get("role") or entry.role),
                     text=title,
                     rect=entry.rect,
+                    confidence=0.95 if title else 0.72,
                 )
             )
             next_id += 1
@@ -609,6 +801,7 @@ def build_scene_map(
                     role="desktop_icon",
                     text=str(icon.get("name") or ""),
                     rect=tuple(icon["rect"]),
+                    confidence=0.94,
                 )
             )
             next_id += 1
@@ -622,11 +815,26 @@ def build_scene_map(
                     role="taskbar",
                     text=str(tb.get("name") or ""),
                     rect=tuple(tb["rect"]),
+                    confidence=0.94,
                 )
             )
             next_id += 1
 
     if include_ocr and frame is not None:
-        collected.extend(ocr_frame_to_elements(frame, include_words=False, start_id=next_id))
+        ocr_els = ocr_frame_to_elements(frame, include_words=False, start_id=next_id)
+        for o in ocr_els:
+            o.confidence = 0.80
+        collected.extend(ocr_els)
+        next_id += len(ocr_els)
+
+    if include_icons and frame is not None:
+        try:
+            from .icon_matcher import detect_unlabeled_icon_candidates
+
+            existing_rects = [e.rect for e in collected]
+            icon_els = detect_unlabeled_icon_candidates(frame, existing_rects, start_id=next_id)
+            collected.extend(icon_els)
+        except Exception:
+            pass
 
     return dedupe_elements(collected)

@@ -274,3 +274,48 @@ def call_vision_provider(
     if vendor in ("custom", "vllm", "local"):
         return "", "Set Custom LLM Base URL in Settings → Models & $0 (e.g. http://127.0.0.1:1234/v1).", 0
     return "", f"Unsupported provider: {provider_spec}", 0
+
+
+def stream_openai_text(
+    client: httpx.Client,
+    base_url: str,
+    api_key: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    on_delta: Callable[[str], None],
+    is_cancelled: Callable[[], bool],
+    max_tokens: int = 400,
+) -> tuple[str, str]:
+    """SSE token streaming for OpenAI-compatible endpoints (jiwa chat-stream.js pattern)."""
+    url = base_url.rstrip("/") + "/chat/completions"
+    headers = {"Content-Type": "application/json"}
+    if api_key and api_key != "not-needed":
+        headers["Authorization"] = f"Bearer {api_key}"
+    full: list[str] = []
+    try:
+        with client.stream(
+            "POST", url, headers=headers,
+            json={"model": model, "stream": True, "max_tokens": max_tokens, "messages": messages},
+            timeout=30.0,
+        ) as resp:
+            if resp.status_code != 200:
+                return "", f"Stream HTTP {resp.status_code}"
+            for line in resp.iter_lines():
+                if is_cancelled():
+                    return "".join(full), "cancelled"
+                if not line or not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(data)
+                    delta = ((obj.get("choices") or [{}])[0].get("delta") or {}).get("content") or ""
+                    if delta:
+                        full.append(delta)
+                        on_delta(delta)
+                except Exception:
+                    continue
+        return "".join(full), ""
+    except Exception as exc:
+        return "".join(full), scrub_secret(f"Stream error: {exc}")

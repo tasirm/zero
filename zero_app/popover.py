@@ -467,6 +467,29 @@ class ZeroPopover(QWidget):
             if item.widget():
                 item.widget().deleteLater()
 
+    def set_partial_transcript(self, text: str) -> None:
+        """Show live streaming partial speech words in the popover header (pipecat/jiwa UX)."""
+        clean = (text or "").strip()
+        if clean:
+            self.task_title.setText(f'🎤 "{clean[:50]}..."')
+
+    def add_citation_card(self, source: str, snippet: str) -> None:
+        """Render a compact source-cited snippet card (for local RAG / file references)."""
+        from pathlib import Path
+
+        card = QLabel(f"<b>{Path(source).name}</b> — {snippet[:120]}")
+        card.setWordWrap(True)
+        card.setTextFormat(Qt.TextFormat.RichText)
+        card.setStyleSheet(
+            "background: rgba(56,189,248,0.12); border-left: 2px solid #38BDF8; "
+            "border-radius: 4px; padding: 4px 6px; color: #E2E8F0; font-size: 10.5px;"
+        )
+        self.steps_layout.insertWidget(max(0, self.steps_layout.count() - 1), card)
+        while self.steps_layout.count() > 22:
+            item = self.steps_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
     def set_task_title(self, text: str) -> None:
         self.task_title.setText(text[:56])
 

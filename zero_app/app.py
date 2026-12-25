@@ -42,8 +42,13 @@ from .neural_tts import NeuralTTS
 from .overlay import CompanionOverlay
 from .popover import ZeroPopover
 from .power_guard import PowerGuard
+from .app_switcher import switch_or_launch_app
+from .browser_tabs import execute_tab_close, parse_tab_command
+from .local_rag import LocalRAGStore
 from .local_router import is_followup_fresh, parse_local_intent
+from .numbers_overlay import NumbersOverlay, parse_number_command
 from .quota import QuotaGuard
+from .voice_guard import is_suspicious_transcript, wav_duration_seconds
 from .remote_server import PhoneRemoteServer
 from .routines import RoutineStore
 from .screen_map_overlay import ScreenMapOverlay
@@ -51,7 +56,7 @@ from .settings_dialog import SettingsDialog
 from .smart_actions import pick_model_profile, try_smart_local_action
 from .theme import build_qss, make_app_icon
 from .uia_backend import UIABackend
-from .uia_fast import prepare_fast_uia, shutdown_fast_uia
+from .uia_fast import is_secure_field_focused, prepare_fast_uia, scan_window_fast, shutdown_fast_uia
 from .verifier import ActionTimeline, fast_screen_hash, screen_changed
 from .voice import AlwaysListener, MicRecorder, transcribe_wav_gemini, transcribe_wav_windows_local, warm_stt_connection
 from .win_platform import (
@@ -173,6 +178,8 @@ class ZeroController:
             ),
             on_action=self._on_map_element_action,
         )
+        self.numbers_overlay = NumbersOverlay()
+        self.rag = LocalRAGStore()
 
         # UI components (overlay stays HIDDEN when idle — zero click interference!)
         self.overlay = CompanionOverlay()
@@ -339,6 +346,7 @@ class ZeroController:
         shutdown_ocr_worker()
         shutdown_fast_uia()
         self.screen_map_overlay.close()
+        self.numbers_overlay.clear_badges()
         self.overlay.close()
         self.confirm_pill.close()
         self.caption_bubble.close()
@@ -489,6 +497,7 @@ class ZeroController:
         if self._transcribing or not wav_bytes:
             return
         self._transcribing = True
+        self._last_wav_dur_s = wav_duration_seconds(wav_bytes)
         self.overlay.set_state("thinking", "Hearing you...")
 
         def _worker():
@@ -769,6 +778,89 @@ class ZeroController:
             if self._run_explorer_shortcut(low_txt, text):
                 return
 
+        # 0.892) QUICK NUMBERED OVERLAY ("show numbers" / "hide numbers" / "click 3")
+        num_cmd = parse_number_command(text, active=self.numbers_overlay.active)
+        if num_cmd is not None:
+            if num_cmd == "show":
+                fg_n = frontmost_window()
+                t_hwnd = (fg_n.hwnd if fg_n and fg_n.pid != os.getpid() and fg_n.hwnd else 0) or self._last_user_hwnd
+                raw_ctrls = scan_window_fast(t_hwnd, max_nodes=512, max_items=48, budget_ms=320) if t_hwnd else None
+                if not raw_ctrls:
+                    self.popover.add_step("No supported controls found in active window.", "#F5A623")
+                    return
+                placed = self.numbers_overlay.show_badges(raw_ctrls, ttl_ms=20000)
+                self.popover.add_step(f"🔢 Showing {len(placed)} badges — say 'click 1' or 'hide numbers' (20s)", "#D2F56A")
+                return
+            if num_cmd == "hide":
+                self.numbers_overlay.clear_badges()
+                self.popover.add_step("Numbers hidden.", "#98A1B3")
+                return
+            if isinstance(num_cmd, int) and num_cmd > 0:
+                badge = self.numbers_overlay.get_badge(num_cmd)
+                self.numbers_overlay.clear_badges()
+                if badge is not None:
+                    if self.cfg.mode == "drive":
+                        if self.popover.isVisible():
+                            self.popover.hide()
+                            time.sleep(0.04)
+                        self.drive.click(badge["cx"], badge["cy"])
+                        self.popover.add_step(f"⚡ Clicked #{num_cmd} '{badge['name'][:28]}' @ ({badge['cx']},{badge['cy']}) · 0 API", "#34C77B")
+                    else:
+                        self.overlay.handle_overlay_event({"kind": "reticle", "x": badge["cx"], "y": badge["cy"], "label": badge["name"], "color": "#D2F56A", "ttl_ms": 2000})
+                        self.popover.add_step(f"Dry-run: would click #{num_cmd} '{badge['name'][:28]}'", "#5B8CFF")
+                    self.quota.record_request(self._active_provider, instant=True)
+                    self._refresh_quota_ui()
+                    return
+                self.popover.add_step(f"No badge #{num_cmd} visible. Say 'show numbers' first.", "#F5A623")
+                return
+            self.numbers_overlay.clear_badges()
+            self.popover.add_step("No matching number. Try 'show numbers'.", "#F5A623")
+            return
+
+        # 0.894) RICH NATIVE BROWSER TAB CONTROL (English + Hinglish + Devanagari)
+        tab_cmd = parse_tab_command(text)
+        if tab_cmd and self.cfg.mode in ("drive", "background"):
+            fg_t = frontmost_window()
+            t_hwnd = (fg_t.hwnd if fg_t and fg_t.pid != os.getpid() and fg_t.hwnd else 0) or self._last_user_hwnd
+            ok_t, msg_t = execute_tab_close(t_hwnd, tab_cmd, self.drive)
+            self.popover.add_step(f"🗂 {msg_t}" if ok_t else f"⚠ {msg_t}", "#34C77B" if ok_t else "#F5A623")
+            if ok_t:
+                self.quota.record_request(self._active_provider, instant=True)
+                self._refresh_quota_ui()
+            return
+
+        # 0.896) SWITCH BACK / PREVIOUS APP (0-API)
+        if intent and intent.kind == "switch_back":
+            prev_app = self.memory.previous_app()
+            if prev_app:
+                ok_sw, info_sw, _ = switch_or_launch_app(prev_app, verify_launch=False)
+                self.popover.add_step(f"⇄ Switched back to {info_sw}" if ok_sw else f"Could not switch to {prev_app}", "#34C77B" if ok_sw else "#F5A623")
+                return
+            self.drive.press("alt+tab")
+            self.popover.add_step("⇄ Alt+Tab", "#34C77B")
+            return
+
+        # 0.898) OFFLINE DESKTOP RAG (SQLite FTS5 notes & PDF search with citation cards!)
+        if intent and intent.kind == "rag_index":
+            raw_p = str(intent.args.get("path") or "").strip()
+            target_dir = Path(raw_p) if raw_p else (Path.home() / "Documents")
+            f_cnt, c_cnt = self.rag.index_folder(target_dir)
+            self.popover.add_step(f"📚 Indexed {f_cnt} file(s) ({c_cnt} chunks) from {target_dir.name}", "#34C77B")
+            return
+        if intent and intent.kind == "rag_search":
+            rq = str(intent.args.get("query") or "")
+            hits = self.rag.search(rq, k=3)
+            if not hits:
+                self.popover.add_step(f"📚 No indexed notes matched '{rq}'. Say 'index folder <path>' first.", "#F5A623")
+                return
+            self.popover.set_task_title(f"Notes: {rq}")
+            for h in hits:
+                self.popover.add_citation_card(h["source"], h["text"])
+            self._last_reply_text = hits[0]["text"][:220]
+            self.quota.record_request(self._active_provider, instant=True)
+            self._refresh_quota_ui()
+            return
+
         # 0.9) LIVE SCREEN MAP INSPECTOR: "inspect screen" / "show screen map" / "what can you see"
         if low_txt in ("inspect screen", "show screen map", "screen map", "show elements", "show boxes"):
             self.inspect_screen_map()
@@ -811,16 +903,18 @@ class ZeroController:
                     return
             elif self.cfg.mode in ("drive", "background"):
                 t0 = time.monotonic()
-                launched, info = launch_windows_app(app_query)
+                launched, info, kind = switch_or_launch_app(app_query, verify_launch=True)
                 if launched:
                     lat_ms = (time.monotonic() - t0) * 1000.0
-                    self.popover.add_step(f"✓ Opened {info}  ({lat_ms:.0f} ms · free instant)", "#34C77B")
-                    self.overlay.set_state("done", f"Opened {info}", ttl_s=2.2)
+                    self.memory.record_app(info.split(" ")[0])
+                    verb_lbl = "Switched to" if kind == "switched" else "Opened"
+                    self.popover.add_step(f"✓ {verb_lbl} {info}  ({lat_ms:.0f} ms · free instant)", "#34C77B")
+                    self.overlay.set_state("done", f"{verb_lbl} {info[:28]}", ttl_s=2.2)
                     self.quota.record_request(self._active_provider, instant=True)
                     self._refresh_quota_ui()
                     append_history({"mode": self.cfg.mode, "line": f'open "{info}"', "text": text, "latency_ms": lat_ms, "status": "ok"})
                     if self.cfg.speak_replies:
-                        self.tts.speak(f"Opened {info}", rate=self.cfg.tts_rate)
+                        self.tts.speak(f"{verb_lbl} {info.split(' (')[0]}", rate=self.cfg.tts_rate)
                     return
 
         # 3) SMART "WRITE / TYPE <text> IN <app>": ALWAYS focuses the requested app (never Zero!)
@@ -835,7 +929,14 @@ class ZeroController:
             if self._focus_target_app_for_writing(app_name):
                 fg = frontmost_window()
                 if fg is None or fg.pid != os.getpid():
-                    self.drive.type_text(content, abort_fn=lambda: self._stop_requested)
+                    if is_secure_field_focused() is True:
+                        self.popover.add_step("🔒 Blocked typing into a password field for safety.", "#F5A623")
+                        return
+                    chk_hwnd = fg.hwnd if fg else 0
+                    ok_tp, err_tp = self.drive.type_text(content, abort_fn=lambda: self._stop_requested, check_hwnd=chk_hwnd)
+                    if not ok_tp:
+                        self.popover.add_step(f"⏸ Typing stopped ({err_tp}).", "#F5A623")
+                        return
                     self.popover.add_step(f"✓ Wrote text in {app_name} (free instant)", "#34C77B")
                     self.overlay.set_state("done", f"Wrote in {app_name}", ttl_s=2.0)
                     self.quota.record_request(self._active_provider, instant=True)
@@ -1306,6 +1407,7 @@ class ZeroController:
         if not self.mic.is_recording:
             return
         wav = self.mic.stop_wav()
+        self._last_wav_dur_s = wav_duration_seconds(wav)
         self.popover.set_recording(False)
         self.always_listener.set_muted(False)
         if not wav:
@@ -1339,6 +1441,11 @@ class ZeroController:
         if not clean:
             self.overlay.set_state("listening" if self.cfg.always_listening else "idle")
             return
+        if is_suspicious_transcript(clean, getattr(self, "_last_wav_dur_s", 0.0)):
+            self.popover.add_step("↻ Ignored likely STT loop hallucination.", "#F5A623")
+            self.overlay.set_state("listening" if self.cfg.always_listening else "idle")
+            return
+        self.popover.set_partial_transcript(clean)
         # Optional wake-word check in Always-Listening mode
         if self.cfg.always_listening and self.cfg.wake_word and not self.mic.is_recording:
             ww = self.cfg.wake_word.lower()
@@ -1621,10 +1728,12 @@ class ZeroController:
         # Remember last real (non-Zero) foreground window so we NEVER type into ourselves!
         fg = frontmost_window()
         if fg is not None and fg.pid != os.getpid() and fg.hwnd:
-            if fg.hwnd != self._last_user_hwnd and self._last_located:
-                loc_hwnd = int(self._last_located.get("hwnd", 0))
-                if loc_hwnd and loc_hwnd != fg.hwnd:
-                    self._last_located = None
+            if fg.hwnd != self._last_user_hwnd:
+                self.memory.record_app(fg.exe)
+                if self._last_located:
+                    loc_hwnd = int(self._last_located.get("hwnd", 0))
+                    if loc_hwnd and loc_hwnd != fg.hwnd:
+                        self._last_located = None
             self._last_user_hwnd = fg.hwnd
             self.executor.last_user_hwnd = fg.hwnd
         if self._last_located and (time.monotonic() - float(self._last_located.get("ts", 0.0))) > 60.0:

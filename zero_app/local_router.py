@@ -172,4 +172,15 @@ def parse_local_intent(raw_text: str) -> Optional[LocalIntent]:
             name = "menu"
         return LocalIntent("icon_action", {"name": name, "click": low.startswith(("click", "tap"))})
 
+    if low in ("switch back", "previous app", "go back to previous app", "pichla app", "wapas jao"):
+        return LocalIntent("switch_back", {})
+
+    m_rag_idx = re.match(r"^index\s+(?:my\s+)?(?:folder|notes|docs|documents)(?:\s+(.+))?$", text, re.I)
+    if m_rag_idx:
+        return LocalIntent("rag_index", {"path": (m_rag_idx.group(1) or "").strip().strip('"')})
+
+    m_rag_q = re.match(r"^(?:search\s+(?:my\s+)?(?:notes|docs|knowledge(?:\s+base)?|pdfs?)\s+(?:for\s+)?|what\s+do\s+my\s+(?:notes|docs|pdfs?)\s+say\s+about\s+)(.+)$", text, re.I)
+    if m_rag_q:
+        return LocalIntent("rag_search", {"query": m_rag_q.group(1).strip(" ?.")})
+
     return None

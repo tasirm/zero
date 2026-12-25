@@ -31,6 +31,13 @@ from .command_exec import CommandExecutor, parse_command_line
 from .config import AppConfig, is_window_blocked, load_app_notes, load_calibration_profiles, split_provider
 from .credentials import get_key, has_key, scrub_secret
 from .providers import call_vision_provider
+from .safety_guard import (
+    ActionAttempts,
+    DuplicateActionError,
+    build_expectation,
+    parse_intent_scope,
+    verify_expectation,
+)
 from .screen_map import (
     SceneElement,
     detect_explorer_folder_path,
@@ -40,7 +47,13 @@ from .screen_map import (
     redact_visible_secrets_from_jpeg,
 )
 from .uia_backend import UIABackend
-from .uia_fast import fast_hit_test, scan_window_fast
+from .uia_fast import (
+    fast_hit_test,
+    get_focused_field_info,
+    is_secure_field_focused,
+    probe_gmail_draft_fast,
+    scan_window_fast,
+)
 from .verifier import fast_screen_thumb, screen_changed
 from .win_platform import find_active_popup_hwnd, frontmost_window
 
@@ -636,6 +649,8 @@ class ZeroEngine:
 
         history: list[str] = []
         started_t = time.monotonic()
+        attempts = ActionAttempts()
+        intent_scope = parse_intent_scope(goal)
 
         self.on_event({"type": "computer.label.updated", "data": {"label": "Thinking"}})
 
@@ -864,6 +879,50 @@ class ZeroEngine:
                             line = " ".join([verb, str(int(round(rfx))), str(int(round(rfy))), *tail])
                             source = "zoom-3x"
 
+                # 1) User-Intent Negation Guard (independent of LLM/screen!)
+                if step_effect in ("send", "delete", "pay", "upload", "run", "agree"):
+                    perm = intent_scope.allows(step_effect)
+                    if perm == "refused":
+                        self.on_event({"type": "say", "data": {"text": f"Blocked '{step_effect}' because your request said not to."}})
+                        self.on_event({"type": "computer.label.updated", "data": {"label": "Paused"}})
+                        return
+                    if perm == "no" and step_effect in ("send", "delete", "pay"):
+                        self.on_event({"type": "computer.label.updated", "data": {"label": "Waiting for you"}})
+                        if not self._request_confirm(f"Confirm unrequested '{step_effect}' action: {line}", cfg.confirm_timeout_s):
+                            self.on_event({"type": "computer.label.updated", "data": {"label": "Paused"}})
+                            return
+                        self.on_event({"type": "computer.label.updated", "data": {"label": "Working"}})
+
+                # 2) SecureFocus guard: NEVER blindly type into a password field!
+                if verb == "type" and mode == "drive" and is_secure_field_focused() is True:
+                    self.on_event({"type": "say", "data": {"text": "Paused — focused field is a password box. Please enter it yourself."}})
+                    self.on_event({"type": "computer.label.updated", "data": {"label": "Paused"}})
+                    return
+
+                # 3) Gmail Draft Recipient Verification before clicking Send
+                if verb == "click" and mode == "drive" and "send" in (target_label or "").lower() and ax_hwnd:
+                    draft = probe_gmail_draft_fast(ax_hwnd)
+                    if draft is not None:
+                        if not draft.get("safe", False):
+                            self.on_event({"type": "say", "data": {"text": f"Paused Gmail Send — cannot verify recipients ({draft.get('reason', 'unknown')}). Please send manually."}})
+                            self.on_event({"type": "computer.label.updated", "data": {"label": "Paused"}})
+                            return
+                        rcpts = ", ".join(draft.get("recipients") or []) or "(none)"
+                        subj = str(draft.get("subject") or "(no subject)")[:60]
+                        self.on_event({"type": "computer.label.updated", "data": {"label": "Waiting for you"}})
+                        if not self._request_confirm(f"Send Gmail to [{rcpts}] · Subject: {subj}?", cfg.confirm_timeout_s):
+                            self.on_event({"type": "computer.label.updated", "data": {"label": "Paused"}})
+                            return
+                        self.on_event({"type": "computer.label.updated", "data": {"label": "Working"}})
+
+                # 4) Duplicate-action SHA-256 ledger (prevents double-send/pay/type/delete!)
+                try:
+                    attempts.claim(verb, text=" ".join(args), target=target_label, effect=step_effect)
+                except DuplicateActionError as dup_exc:
+                    self.on_event({"type": "say", "data": {"text": str(dup_exc)}})
+                    self.on_event({"type": "computer.label.updated", "data": {"label": "Paused"}})
+                    return
+
                 # Guard sensitive actions from BOTH regex AND model-declared effect metadata
                 is_sensitive = bool(_SENSITIVE_ACTION_RE.search(line) or step_effect in ("delete", "pay", "run", "send"))
                 if (cfg.confirmations or is_sensitive) and (
@@ -925,6 +984,15 @@ class ZeroEngine:
                     # Graceful fallback: aim physically at DOM bounding rect!
                     line = f"click {int(round((dom_el.cx - frame.origin_x) * frame.width / max(1, frame.phys_width)))} {int(round((dom_el.cy - frame.origin_y) * frame.height / max(1, frame.phys_height)))}" if frame else line
 
+                # Semantic post-action expectation (focus/ToggleState/IsSelected/antonym!)
+                snapped_ctrl_dict: Optional[dict[str, Any]] = None
+                if snapped and first_pt is not None and aim_controls:
+                    for ac in aim_controls:
+                        if ac.name == target_label or (ac.role == el_role and abs(ac.cx_norm - (first_pt[0] * 1000.0 / max(1, frame.width - 1))) < 120):
+                            snapped_ctrl_dict = {"role": ac.role, "name": ac.name, "rect": list(ac.phys_rect)}
+                            break
+                sem_exp = build_expectation(verb, snapped_ctrl_dict, effect=step_effect) if mode == "drive" else None
+
                 t_exec = time.monotonic()
                 before_thumb = b""
                 should_verify = (
@@ -946,7 +1014,12 @@ class ZeroEngine:
                 )
 
                 verified_change = True
-                if should_verify and res.get("ok") and before_thumb:
+                if res.get("ok") and sem_exp is not None and sem_exp.get("kind") == "focus":
+                    foc = get_focused_field_info()
+                    sem_ok = verify_expectation(sem_exp, [], focused_info=foc)
+                    if sem_ok is not None:
+                        verified_change = sem_ok
+                elif should_verify and res.get("ok") and before_thumb:
                     time.sleep(0.26)
                     after_thumb = fast_screen_thumb(hwnd=ax_hwnd)
                     thresh = 0.35 if verb == "type" else 1.2

@@ -130,6 +130,15 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["name"],
         },
     },
+    {
+        "name": "zero_rag_search",
+        "description": "Search Zero's local offline SQLite FTS5 knowledge base of indexed notes and documents, returning ranked chunk citations.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}, "k": {"type": "integer"}},
+            "required": ["query"],
+        },
+    },
 ]
 
 # Accept legacy igris_* names cleanly so existing Claude/Cursor configs keep working!
@@ -285,6 +294,14 @@ def _handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         cx, cy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
         return {"content": [{"type": "text", "text": json.dumps({"found": True, "name": icon_name, "score": score, "rect": list(rect), "center": [cx, cy]})}]}
 
+    if canonical == "zero_rag_search":
+        from .local_rag import LocalRAGStore
+
+        q = str(args.get("query", "")).strip()
+        k = int(args.get("k") or 4)
+        hits = LocalRAGStore().search(q, k=k)
+        return {"content": [{"type": "text", "text": json.dumps({"query": q, "results": hits})}]}
+
     return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
 
 
@@ -303,7 +320,7 @@ def handle_rpc(msg: dict[str, Any]) -> dict[str, Any] | None:
             "result": {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "zero", "version": "1.2.0"},
+                "serverInfo": {"name": "zero", "version": "1.3.0"},
             },
         }
     if method == "tools/list":

@@ -537,12 +537,21 @@ class DriveInput:
         self._mouse_flag(up)
         self.held_buttons.discard(button)
 
-    def type_text(self, text: str, abort_fn: Optional[Callable[[], bool]] = None) -> tuple[bool, str]:
-        """Type Unicode text character-by-character safely (15ms gap avoids Notepad drop bugs)."""
+    def type_text(
+        self,
+        text: str,
+        abort_fn: Optional[Callable[[], bool]] = None,
+        check_hwnd: int = 0,
+    ) -> tuple[bool, str]:
+        """Type Unicode text character-by-character safely (15ms gap + foreground HWND steal guard)."""
         for ch in text:
             if abort_fn and abort_fn():
                 self.release_all()
                 return False, "stopped"
+            if check_hwnd and sys.platform == "win32" and user32 is not None:
+                if int(user32.GetForegroundWindow() or 0) != int(check_hwnd):
+                    self.release_all()
+                    return False, "target_window_changed"
             if ch == "\n":
                 self.press("return")
             elif ch == "\t":

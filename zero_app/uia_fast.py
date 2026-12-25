@@ -41,6 +41,7 @@ public sealed class FastControl {
   public string role, name;
   public int x1, y1, x2, y2;
   public bool enabled;
+  public bool? selected;
 }
 
 public static class ZeroUIA {
@@ -89,6 +90,145 @@ public static class ZeroUIA {
     return root == new IntPtr(targetHwnd);
   }
 
+  public static bool SecureFocus(int selfPid) {
+    EnsureDpi();
+    try {
+      var f = AutomationElement.FocusedElement;
+      if (f == null || f.Current.ProcessId == selfPid) return false;
+      return f.Current.IsPassword;
+    } catch { return false; }
+  }
+
+  public static string FocusedInfoJson(int selfPid) {
+    EnsureDpi();
+    try {
+      var f = AutomationElement.FocusedElement;
+      if (f == null || f.Current.ProcessId == selfPid) return "{\"ok\":false}";
+      bool isField = IsField(f.Current.ControlType);
+      bool isPw = f.Current.IsPassword;
+      string nm = isPw ? "" : ((f.Current.Name ?? "").Trim().Replace("\\","\\\\").Replace("\"","\\\"").Replace("\r"," ").Replace("\n"," "));
+      if (nm.Length > 64) nm = nm.Substring(0, 64);
+      string role = RoleFor(f.Current.ControlType) ?? "";
+      return "{\"ok\":true,\"is_field\":" + isField.ToString().ToLowerInvariant() + ",\"is_password\":" + isPw.ToString().ToLowerInvariant() + ",\"role\":\"" + role + "\",\"name\":\"" + nm + "\"}";
+    } catch { return "{\"ok\":false}"; }
+  }
+
+  static int[] BoxCenter(Rect r) {
+    if (r.IsEmpty || r.Width < 3 || r.Height < 3) return null;
+    return new int[] { (int)Math.Round(r.X + r.Width / 2), (int)Math.Round(r.Y + r.Height / 2) };
+  }
+
+  static AutomationElement FindTabStrip(AutomationElement parent, int depth, ref int budget) {
+    if (depth >= 20 || budget <= 0) return null;
+    AutomationElement c = null;
+    try { c = walker.GetFirstChild(parent); } catch { return null; }
+    while (c != null && budget-- > 0) {
+      try {
+        var t = c.Current.ControlType;
+        if (t == ControlType.Document || t == ControlType.ToolBar || IsField(t) || t == ControlType.Button) {
+          c = walker.GetNextSibling(c);
+          continue;
+        }
+        if (t == ControlType.Tab) return c;
+        var found = FindTabStrip(c, depth + 1, ref budget);
+        if (found != null) return found;
+        c = walker.GetNextSibling(c);
+      } catch { break; }
+    }
+    return null;
+  }
+
+  public static string BrowserTabsJson(long targetHwnd, int selfPid) {
+    EnsureDpi();
+    IntPtr hwnd = targetHwnd > 0 ? new IntPtr(targetHwnd) : GetForegroundWindow();
+    if (hwnd == IntPtr.Zero) return "[]";
+    AutomationElement root = null;
+    try { root = AutomationElement.FromHandle(hwnd); } catch { return "[]"; }
+    if (root == null || root.Current.ProcessId == selfPid) return "[]";
+    int budget = 400;
+    var strip = FindTabStrip(root, 0, ref budget);
+    if (strip == null) return "[]";
+    var cache = new CacheRequest();
+    cache.Add(AutomationElement.ControlTypeProperty);
+    cache.Add(AutomationElement.NameProperty);
+    cache.Add(AutomationElement.BoundingRectangleProperty);
+    cache.Add(SelectionItemPattern.IsSelectedProperty);
+    cache.TreeScope = TreeScope.Subtree;
+    var arr = new List<string>();
+    try {
+      var kids = strip.GetUpdatedCache(cache).CachedChildren;
+      foreach (AutomationElement tab in kids) {
+        if (tab.Cached.ControlType != ControlType.TabItem) continue;
+        string nm = (tab.Cached.Name ?? "").Trim().Replace("\\","\\\\").Replace("\"","\\\"").Replace("\r"," ").Replace("\n"," ");
+        bool sel = true.Equals(tab.GetCachedPropertyValue(SelectionItemPattern.IsSelectedProperty));
+        int[] hdr = BoxCenter(tab.Cached.BoundingRectangle);
+        int[] cls = null;
+        foreach (AutomationElement b in tab.CachedChildren) {
+          if (b.Cached.ControlType != ControlType.Button) continue;
+          string bn = (b.Cached.Name ?? "").Trim().ToLowerInvariant();
+          if (bn == "close" || bn == "close tab") { cls = BoxCenter(b.Cached.BoundingRectangle); break; }
+        }
+        string hdrStr = hdr != null ? ("[" + hdr[0] + "," + hdr[1] + "]") : "null";
+        string clsStr = cls != null ? ("[" + cls[0] + "," + cls[1] + "]") : "null";
+        arr.Add("{\"name\":\"" + nm + "\",\"selected\":" + sel.ToString().ToLowerInvariant() + ",\"header\":" + hdrStr + ",\"close\":" + clsStr + "}");
+      }
+    } catch {}
+    return "[" + String.Join(",", arr) + "]";
+  }
+
+  public static string GmailDraftJson(long targetHwnd, int selfPid) {
+    EnsureDpi();
+    IntPtr hwnd = targetHwnd > 0 ? new IntPtr(targetHwnd) : GetForegroundWindow();
+    if (hwnd == IntPtr.Zero) return "{\"found\":false}";
+    AutomationElement root = null;
+    try { root = AutomationElement.FromHandle(hwnd); } catch { return "{\"found\":false}"; }
+    if (root == null || root.Current.ProcessId == selfPid) return "{\"found\":false}";
+    try {
+      var docs = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document));
+      AutomationElement gmailDoc = null;
+      foreach (AutomationElement d in docs) {
+        var val = d.GetCurrentPropertyValue(ValuePattern.ValueProperty, true) as string;
+        if (val != null && val.StartsWith("https://mail.google.com/mail/")) { gmailDoc = d; break; }
+      }
+      if (gmailDoc == null) return "{\"found\":false}";
+      var btns = gmailDoc.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+      AutomationElement sendBtn = null;
+      foreach (AutomationElement b in btns) {
+        string bn = (b.Current.Name ?? "").Replace("\u202a","").Replace("\u202c","").Trim();
+        if (bn == "Send" || bn == "Send (Ctrl-Enter)" || bn == "Send (Ctrl+Enter)") { sendBtn = b; break; }
+      }
+      if (sendBtn == null) return "{\"found\":false}";
+      var dlg = walker.GetParent(sendBtn);
+      while (dlg != null && !Automation.Compare(dlg, gmailDoc)) {
+        if (dlg.Current.LocalizedControlType == "dialog" || dlg.Current.ControlType == ControlType.Window) break;
+        dlg = walker.GetParent(dlg);
+      }
+      if (dlg == null || Automation.Compare(dlg, gmailDoc)) return "{\"found\":true,\"safe\":false,\"reason\":\"dialog_unscoped\"}";
+      var addrRe = new System.Text.RegularExpressions.Regex(@"[a-zA-Z0-9._%+'-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}");
+      var rcpts = new List<string>();
+      string subject = "";
+      bool safe = true;
+      string reason = "";
+      var kids = dlg.FindAll(TreeScope.Descendants, Condition.TrueCondition);
+      if (kids.Count > 500) return "{\"found\":true,\"safe\":false,\"reason\":\"too_many_nodes\"}";
+      foreach (AutomationElement e in kids) {
+        string nm = e.Current.Name ?? "";
+        string rl = e.Current.LocalizedControlType ?? "";
+        if (nm.IndexOf("Uploading", StringComparison.OrdinalIgnoreCase) >= 0) { safe = false; reason = "uploading"; }
+        if (System.Text.RegularExpressions.Regex.IsMatch(nm, @"(\+\s*\d+\b(?!@)|\d+ (more|others)\b|undisclosed recipients)", System.Text.RegularExpressions.RegexOptions.IgnoreCase)) { safe = false; reason = "hidden_recipients"; }
+        if (nm == "Subject" || nm == "Subject line") {
+          object vp; if (e.TryGetCurrentPattern(ValuePattern.Pattern, out vp)) subject = (((ValuePattern)vp).Current.Value ?? "").Replace("\"","\\\"");
+        }
+        if (rl == "option" || rl == "listitem" || e.Current.ControlType == ControlType.ListItem) {
+          foreach (System.Text.RegularExpressions.Match m in addrRe.Matches(nm)) {
+            if (!rcpts.Contains(m.Value)) rcpts.Add("\"" + m.Value.Replace("\"","") + "\"");
+          }
+        }
+      }
+      return "{\"found\":true,\"safe\":" + safe.ToString().ToLowerInvariant() + ",\"reason\":\"" + reason + "\",\"subject\":\"" + subject + "\",\"recipients\":[" + String.Join(",", rcpts) + "]}";
+    } catch { return "{\"found\":false}"; }
+  }
+
   public static List<FastControl> Scan(long targetHwnd, int selfPid, int maxNodes, int maxItems, int budgetMs) {
     EnsureDpi();
     var outList = new List<FastControl>(64);
@@ -135,6 +275,17 @@ public static class ZeroUIA {
                 string nm = "";
                 try { nm = (child.Current.Name ?? "").Trim(); } catch {}
                 if (nm.Length > 0 && nm.Length <= 96) {
+                  bool? sel = null;
+                  try {
+                    if (role == "switch" || role == "checkbox") {
+                      object tg = child.GetCurrentPropertyValue(TogglePattern.ToggleStateProperty, true);
+                      if (tg is ToggleState && (ToggleState)tg != ToggleState.Indeterminate)
+                        sel = (ToggleState)tg == ToggleState.On;
+                    } else if (role == "tab" || role == "radio") {
+                      object sp = child.GetCurrentPropertyValue(SelectionItemPattern.IsSelectedProperty, true);
+                      if (sp is bool) sel = (bool)sp;
+                    }
+                  } catch {}
                   outList.Add(new FastControl {
                     role = role,
                     name = nm,
@@ -142,7 +293,8 @@ public static class ZeroUIA {
                     y1 = (int)Math.Round(box.Y),
                     x2 = (int)Math.Round(box.X + box.Width),
                     y2 = (int)Math.Round(box.Y + box.Height),
-                    enabled = true
+                    enabled = true,
+                    selected = sel
                   });
                 }
               }
@@ -175,6 +327,15 @@ while ($true) {
     } elseif ($req.cmd -eq 'hittest') {
       $ok = [ZeroUIA]::HitTestHwnd([int]$req.x, [int]$req.y, [long]$req.hwnd)
       $writer.WriteLine('{"ok":' + ($ok.ToString().ToLowerInvariant()) + '}')
+    } elseif ($req.cmd -eq 'secure') {
+      $sec = [ZeroUIA]::SecureFocus([int]$req.selfPid)
+      $writer.WriteLine('{"ok":true,"secure":' + ($sec.ToString().ToLowerInvariant()) + '}')
+    } elseif ($req.cmd -eq 'focus') {
+      $writer.WriteLine([ZeroUIA]::FocusedInfoJson([int]$req.selfPid))
+    } elseif ($req.cmd -eq 'tabs') {
+      $writer.WriteLine('{"ok":true,"tabs":' + [ZeroUIA]::BrowserTabsJson([long]$req.hwnd, [int]$req.selfPid) + '}')
+    } elseif ($req.cmd -eq 'gmail_draft') {
+      $writer.WriteLine([ZeroUIA]::GmailDraftJson([long]$req.hwnd, [int]$req.selfPid))
     } elseif ($req.cmd -eq 'scan') {
       $sw = [Diagnostics.Stopwatch]::StartNew()
       $items = [ZeroUIA]::Scan([long]$req.hwnd, [int]$req.selfPid, [int]$req.maxNodes, [int]$req.maxItems, [int]$req.budgetMs)
@@ -182,7 +343,8 @@ while ($true) {
       $arr = New-Object System.Collections.Generic.List[string]
       foreach ($it in $items) {
         $n = ($it.name -replace '\\','\\\\' -replace '"','\"' -replace "`r|`n",' ')
-        $arr.Add('{"role":"' + $it.role + '","name":"' + $n + '","rect":[' + $it.x1 + ',' + $it.y1 + ',' + $it.x2 + ',' + $it.y2 + ']}')
+        $selJson = if ($null -eq $it.selected) { 'null' } else { $it.selected.ToString().ToLowerInvariant() }
+        $arr.Add('{"role":"' + $it.role + '","name":"' + $n + '","selected":' + $selJson + ',"rect":[' + $it.x1 + ',' + $it.y1 + ',' + $it.x2 + ',' + $it.y2 + ']}')
       }
       $writer.WriteLine('{"ok":true,"ms":' + $sw.ElapsedMilliseconds + ',"controls":[' + ($arr -join ',') + ']}')
     } else {
@@ -377,6 +539,40 @@ def fast_uia_last_ms() -> float:
 
 def fast_hit_test(x: int, y: int, target_hwnd: int) -> Optional[bool]:
     return _FAST_UIA.hit_test_hwnd(x, y, target_hwnd)
+
+
+def is_secure_field_focused() -> Optional[bool]:
+    """True when focused control in foreground app is a password field (never type blindly!)."""
+    if os.name != "nt":
+        return False
+    resp = _FAST_UIA._request({"cmd": "secure", "selfPid": os.getpid()}, timeout_s=1.0)
+    if not resp or not resp.get("ok"):
+        return None
+    return bool(resp.get("secure"))
+
+
+def get_focused_field_info() -> Optional[dict[str, Any]]:
+    if os.name != "nt":
+        return None
+    resp = _FAST_UIA._request({"cmd": "focus", "selfPid": os.getpid()}, timeout_s=1.0)
+    return resp if resp and resp.get("ok") else None
+
+
+def scan_browser_tabs_fast(hwnd: int) -> list[dict[str, Any]]:
+    if os.name != "nt" or not hwnd:
+        return []
+    resp = _FAST_UIA._request({"cmd": "tabs", "hwnd": int(hwnd), "selfPid": os.getpid()}, timeout_s=2.0)
+    if not resp or not resp.get("ok"):
+        return []
+    return list(resp.get("tabs") or [])
+
+
+def probe_gmail_draft_fast(hwnd: int) -> Optional[dict[str, Any]]:
+    """Locally inspect Gmail compose recipients/subject before Send (body text NEVER leaves PC!)."""
+    if os.name != "nt" or not hwnd:
+        return None
+    resp = _FAST_UIA._request({"cmd": "gmail_draft", "hwnd": int(hwnd), "selfPid": os.getpid()}, timeout_s=2.2)
+    return resp if resp and resp.get("found") else None
 
 
 def shutdown_fast_uia() -> None:

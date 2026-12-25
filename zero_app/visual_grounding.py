@@ -124,7 +124,7 @@ def annotate_frame_for_vlm(
     elements: list[dict[str, Any]],
     draw_som: bool = True,
     draw_grid: bool = True,
-    max_som_boxes: int = 45,
+    max_som_boxes: int = 80,
     jpeg_quality: int = 78,
 ) -> bytes:
     """Return a copy of frame.jpeg annotated with a 0..1000 ruler grid and Set-of-Mark #N tags."""
@@ -158,6 +158,7 @@ def annotate_frame_for_vlm(
             (52, 211, 153, 215),   # emerald
         ]
         drawn = 0
+        used_tags: list[tuple[int, int, int, int]] = []
         for el in elements:
             if drawn >= max_som_boxes:
                 break
@@ -180,9 +181,19 @@ def annotate_frame_for_vlm(
             tag = f"#{n}"
             tw = len(tag) * 7 + 6
             th = 14
+            tx = x1
             ty = max(0, y1 - th) if y1 >= th else y1
-            draw.rectangle([x1, ty, min(w - 1, x1 + tw), min(h - 1, ty + th)], fill=(11, 17, 16, 225))
-            draw.text((x1 + 3, ty + 1), tag, font=font_tag, fill=col)
+            # Nudge tag box right/down slightly if overlapping a previous tag pill
+            for _ in range(3):
+                cand = (tx, ty, min(w - 1, tx + tw), min(h - 1, ty + th))
+                hit = any(not (cand[2] < u[0] or cand[0] > u[2] or cand[3] < u[1] or cand[1] > u[3]) for u in used_tags)
+                if not hit:
+                    break
+                tx = min(max(0, w - tw - 1), tx + tw + 2)
+            tag_rect = (tx, ty, min(w - 1, tx + tw), min(h - 1, ty + th))
+            used_tags.append(tag_rect)
+            draw.rectangle(list(tag_rect), fill=(11, 17, 16, 230))
+            draw.text((tx + 3, ty + 1), tag, font=font_tag, fill=col)
             drawn += 1
 
     out_img = Image.alpha_composite(img, overlay).convert("RGB")

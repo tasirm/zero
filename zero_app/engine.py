@@ -377,14 +377,14 @@ class ZeroEngine:
                 lines.append("APP_NOTES: " + " | ".join(notes[:5]))
         if elements:
             compact = []
-            for el in elements[:60]:
+            for el in elements[:95]:
                 nx = int(round(el["x"] * 1000.0 / max(1, fw)))
                 ny = int(round(el["y"] * 1000.0 / max(1, fh)))
                 nw = int(round(el["w"] * 1000.0 / max(1, fw)))
                 nh = int(round(el["h"] * 1000.0 / max(1, fh)))
-                title = (el.get("title") or "").strip()[:48]
+                title = (el.get("title") or "").strip()[:52]
                 compact.append(f'#{el["n"]} {el.get("role", "")} "{title}" norm[{nx},{ny},{nw},{nh}]')
-            lines.append("UI_ELEMENTS (marked on screenshot as #N boxes):\n" + "\n".join(compact))
+            lines.append("UI_ELEMENTS (content-prioritized #N boxes on screenshot):\n" + "\n".join(compact))
         if history:
             lines.append("PREVIOUS_ACTIONS:\n" + "\n".join(history[-6:]))
         return "\n\n".join(lines)
@@ -624,6 +624,27 @@ class ZeroEngine:
                 )
                 elements = list(ax.get("elements") or [])
 
+            # When UIA finds very few named controls (PDFs, images, terminals, canvas apps),
+            # enrich the prompt with offline Windows OCR text bounding boxes!
+            ocr_note = ""
+            named_count = sum(1 for e in elements if (e.get("title") or "").strip())
+            if frame is not None and named_count < 15:
+                try:
+                    from .screen_map import ocr_frame_to_elements
+
+                    ocr_els = ocr_frame_to_elements(frame, include_words=False)
+                    if ocr_els:
+                        lines_txt = []
+                        for o in ocr_els[:40]:
+                            onx = int(round((o.rect[0] - frame.origin_x) * 1000.0 / max(1, frame.phys_width)))
+                            ony = int(round((o.rect[1] - frame.origin_y) * 1000.0 / max(1, frame.phys_height)))
+                            onw = int(round((o.rect[2] - o.rect[0]) * 1000.0 / max(1, frame.phys_width)))
+                            onh = int(round((o.rect[3] - o.rect[1]) * 1000.0 / max(1, frame.phys_height)))
+                            lines_txt.append(f'"{o.text[:48]}" norm[{onx},{ony},{onw},{onh}]')
+                        ocr_note = "\n\nVISIBLE_OCR_TEXT (exact boxes from offline Windows OCR):\n" + "\n".join(lines_txt)
+                except Exception:
+                    ocr_note = ""
+
             annotated_jpeg = frame.jpeg if frame is not None else b""
             if frame is not None:
                 try:
@@ -631,7 +652,7 @@ class ZeroEngine:
                 except Exception:
                     annotated_jpeg = frame.jpeg
 
-            prompt = self._build_prompt(goal, mode, frame, elements, history, cfg)
+            prompt = self._build_prompt(goal, mode, frame, elements, history, cfg) + ocr_note
             provider = self._active_provider or cfg.provider
             plan, err = self._call_model(provider, prompt, frame, annotated_jpeg, cfg, goal, mode)
             if err:

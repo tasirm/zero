@@ -69,17 +69,26 @@ class UIABackend:
             "ButtonControl", "EditControl", "DocumentControl", "HyperlinkControl",
             "MenuItemControl", "TabItemControl", "ListItemControl", "CheckBoxControl",
             "RadioButtonControl", "ComboBoxControl", "TreeItemControl", "SliderControl",
+            "DataItemControl", "ImageControl",
         }
+        chrome_names = {
+            "minimize", "maximize", "restore", "close", "system",
+            "back", "forward", "up", "refresh", "scroll left", "scroll right",
+            "line up", "line down", "page up", "page down",
+        }
+        content_roles = {"listitem", "treeitem", "dataitem", "hyperlink", "tabitem", "edit"}
+        raw_limit = max(max_elements * 2, 320)
+        candidates: list[tuple[int, int, str, str, tuple[int, int, int, int], bool, bool, Any, int, int, int, int]] = []
 
         try:
             with auto.UIAutomationInitializerInThread():
                 root = auto.ControlFromHandle(hwnd)
                 if root is None:
                     return {"table": "", "frame_seq": int(frame_seq), "frame": [int(fw), int(fh)], "elements": []}
-                idx = 1
                 queue = [(root, 0)]
-                deadline = time.monotonic() + 1.6
-                while queue and idx <= max_elements and time.monotonic() < deadline:
+                deadline = time.monotonic() + 1.8
+                seen_rects: set[tuple[int, int, int, int, str]] = set()
+                while queue and len(candidates) < raw_limit and time.monotonic() < deadline:
                     ctrl, depth = queue.pop(0)
                     if depth > 12:
                         continue
@@ -90,57 +99,58 @@ class UIABackend:
                     if ctype in interesting_types:
                         try:
                             r = ctrl.BoundingRectangle
-                            if r.width() >= 6 and r.height() >= 6:
-                                is_pw = False
-                                try:
-                                    is_pw = bool(ctrl.IsPassword)
-                                except Exception:
-                                    pass
-                                enabled = True
-                                try:
-                                    enabled = bool(ctrl.IsEnabled)
-                                except Exception:
-                                    pass
-                                name = ""
-                                if not is_pw:
-                                    try:
-                                        name = (ctrl.Name or "").strip()[:80]
-                                    except Exception:
-                                        pass
-                                else:
-                                    name = "[password field]"
-                                role = ctype.removesuffix("Control").lower()
+                            if r.width() >= 8 and r.height() >= 8:
                                 fx = int((r.left - ox) * sx)
                                 fy = int((r.top - oy) * sy)
                                 fwidth = max(1, int(r.width() * sx))
                                 fheight = max(1, int(r.height() * sy))
                                 # Skip off-screen elements so #N slots go to visible controls only
-                                if fx >= fw or fy >= fh or fx + fwidth <= 0 or fy + fheight <= 0:
-                                    pass
-                                else:
-                                    entries[idx] = UIElementEntry(
-                                        n=idx,
-                                        role=role,
-                                        name=name,
-                                        rect=(r.left, r.top, r.right, r.bottom),
-                                        is_password=is_pw,
-                                        is_enabled=enabled,
-                                        control=ctrl,
-                                    )
-                                    el_role = "password" if is_pw else role
-                                    el_payload: dict[str, Any] = {
-                                        "n": idx,
-                                        "role": el_role,
-                                        "x": fx,
-                                        "y": fy,
-                                        "w": fwidth,
-                                        "h": fheight,
-                                        "enabled": enabled,
-                                    }
-                                    if not is_pw and name:
-                                        el_payload["title"] = name
-                                    wire_elements.append(el_payload)
-                                    idx += 1
+                                if fx < fw and fy < fh and fx + fwidth > 0 and fy + fheight > 0:
+                                    is_pw = False
+                                    try:
+                                        is_pw = bool(ctrl.IsPassword)
+                                    except Exception:
+                                        pass
+                                    enabled = True
+                                    try:
+                                        enabled = bool(ctrl.IsEnabled)
+                                    except Exception:
+                                        pass
+                                    name = ""
+                                    if not is_pw:
+                                        try:
+                                            name = (ctrl.Name or "").strip()[:80]
+                                        except Exception:
+                                            pass
+                                    else:
+                                        name = "[password field]"
+                                    role = ctype.removesuffix("Control").lower()
+                                    sig = (int(r.left) // 4, int(r.top) // 4, int(r.right) // 4, int(r.bottom) // 4, name.lower())
+                                    if sig not in seen_rects:
+                                        seen_rects.add(sig)
+                                        # Priority score: named content items (folders/files/drives/links) FIRST,
+                                        # window chrome buttons (min/max/close) LAST!
+                                        n_low = name.lower()
+                                        prio = 0
+                                        if role in content_roles:
+                                            prio += 40
+                                        if name and not is_pw:
+                                            prio += 25
+                                        if role in ("button", "menuitem", "checkbox", "radio", "combobox"):
+                                            prio += 15
+                                        if n_low in chrome_names or (r.top - oy) < 34:
+                                            prio -= 35
+                                        if not name:
+                                            prio -= 20
+                                        # Prefer deeper content items over giant outer wrappers
+                                        if fwidth > fw * 0.9 and fheight > fh * 0.9:
+                                            prio -= 50
+                                        candidates.append((
+                                            prio, depth, role, name,
+                                            (r.left, r.top, r.right, r.bottom),
+                                            is_pw, enabled, ctrl,
+                                            fx, fy, fwidth, fheight,
+                                        ))
                         except Exception:
                             pass
                     try:
@@ -150,6 +160,32 @@ class UIABackend:
                         continue
         except Exception:
             return {"table": "", "frame_seq": int(frame_seq), "frame": [int(fw), int(fh)], "elements": []}
+
+        # Rank best content controls into #1..#max_elements
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for idx, (_prio, _depth, role, name, rect, is_pw, enabled, ctrl, fx, fy, fwidth, fheight) in enumerate(candidates[:max_elements], 1):
+            entries[idx] = UIElementEntry(
+                n=idx,
+                role=role,
+                name=name,
+                rect=rect,
+                is_password=is_pw,
+                is_enabled=enabled,
+                control=ctrl,
+            )
+            el_role = "password" if is_pw else role
+            el_payload: dict[str, Any] = {
+                "n": idx,
+                "role": el_role,
+                "x": fx,
+                "y": fy,
+                "w": fwidth,
+                "h": fheight,
+                "enabled": enabled,
+            }
+            if not is_pw and name:
+                el_payload["title"] = name
+            wire_elements.append(el_payload)
 
         with self._lock:
             self._table_id += 1
@@ -321,4 +357,130 @@ class UIABackend:
                 if tok in it["name"].lower():
                     return it
         return None
+
+    def find_element_by_name(self, hwnd: int, query: str, max_depth: int = 14) -> Optional[dict[str, Any]]:
+        """Full-tree UIA search ignoring max_elements caps (finds the 300th folder in Explorer!)."""
+        if auto is None or not hwnd:
+            return None
+        from .screen_map import score_text_match
+
+        q = (query or "").strip().strip('"').strip("'").rstrip("?.!")
+        if not q:
+            return None
+
+        best: Optional[dict[str, Any]] = None
+        best_score = 0
+        try:
+            with auto.UIAutomationInitializerInThread():
+                root = auto.ControlFromHandle(hwnd)
+                if root is None:
+                    return None
+                queue = [(root, 0)]
+                deadline = time.monotonic() + 2.2
+                while queue and time.monotonic() < deadline:
+                    ctrl, depth = queue.pop(0)
+                    if depth > max_depth:
+                        continue
+                    try:
+                        name = (ctrl.Name or "").strip()
+                        r = ctrl.BoundingRectangle
+                        if name and r.width() >= 8 and r.height() >= 8:
+                            sc = score_text_match(name, q)
+                            if sc >= 55:
+                                # Prefer smaller focused items over huge container panes on ties
+                                area = r.width() * r.height()
+                                is_pw = False
+                                try:
+                                    is_pw = bool(ctrl.IsPassword)
+                                except Exception:
+                                    pass
+                                if not is_pw:
+                                    ct = ctrl.ControlTypeName.removesuffix("Control").lower()
+                                    if sc > best_score or (sc == best_score and best and area < best["area"]):
+                                        best_score = sc
+                                        best = {
+                                            "name": name[:80],
+                                            "role": ct,
+                                            "rect": (int(r.left), int(r.top), int(r.right), int(r.bottom)),
+                                            "cx": int((r.left + r.right) // 2),
+                                            "cy": int((r.top + r.bottom) // 2),
+                                            "score": sc,
+                                            "area": area,
+                                        }
+                                        if sc == 100 and ct in ("listitem", "treeitem", "button", "hyperlink", "tabitem"):
+                                            break
+                    except Exception:
+                        pass
+                    try:
+                        for ch in ctrl.GetChildren():
+                            queue.append((ch, depth + 1))
+                    except Exception:
+                        continue
+        except Exception:
+            return None
+        return best
+
+    def scan_desktop_icons(self) -> list[dict[str, Any]]:
+        """Enumerate visible Desktop icons/folders/shortcuts with exact physical pixel rects."""
+        if auto is None:
+            return []
+        import ctypes
+
+        items: list[dict[str, Any]] = []
+        lv_hwnd = 0
+
+        def _find_listview(parent: int) -> int:
+            shell_view = ctypes.windll.user32.FindWindowExW(parent, 0, "SHELLDLL_DefView", None)
+            if shell_view:
+                return ctypes.windll.user32.FindWindowExW(shell_view, 0, "SysListView32", None)
+            return 0
+
+        progman = ctypes.windll.user32.FindWindowW("Progman", None)
+        if progman:
+            lv_hwnd = _find_listview(progman)
+        if not lv_hwnd:
+            worker = 0
+            while True:
+                worker = ctypes.windll.user32.FindWindowExW(0, worker, "WorkerW", None)
+                if not worker:
+                    break
+                lv_hwnd = _find_listview(worker)
+                if lv_hwnd:
+                    break
+        if not lv_hwnd:
+            return []
+
+        try:
+            with auto.UIAutomationInitializerInThread():
+                lv = auto.ControlFromHandle(lv_hwnd)
+                if lv is None:
+                    return []
+                for ch in lv.GetChildren():
+                    try:
+                        name = (ch.Name or "").strip()
+                        r = ch.BoundingRectangle
+                        if name and r.width() >= 12 and r.height() >= 12:
+                            items.append({
+                                "name": name[:80],
+                                "rect": (int(r.left), int(r.top), int(r.right), int(r.bottom)),
+                                "cx": int((r.left + r.right) // 2),
+                                "cy": int((r.top + r.bottom) // 2),
+                            })
+                    except Exception:
+                        continue
+        except Exception:
+            return []
+        return items
+
+    def find_desktop_icon(self, query: str) -> Optional[dict[str, Any]]:
+        from .screen_map import score_text_match
+
+        best = None
+        best_score = 0
+        for item in self.scan_desktop_icons():
+            sc = score_text_match(item["name"], query)
+            if sc > best_score and sc >= 55:
+                best_score = sc
+                best = {**item, "score": sc}
+        return best
 

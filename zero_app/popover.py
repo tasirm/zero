@@ -43,6 +43,7 @@ class ZeroPopover(QWidget):
         on_open_settings: Callable[[int], None],
         on_macro: Callable[[dict], None],
         on_quit: Callable[[], None],
+        on_inspect_screen: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(None)
         self.on_submit_task = on_submit_task
@@ -58,6 +59,7 @@ class ZeroPopover(QWidget):
         self.on_open_settings = on_open_settings
         self.on_macro = on_macro
         self.on_quit = on_quit
+        self.on_inspect_screen = on_inspect_screen
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -301,6 +303,11 @@ class ZeroPopover(QWidget):
         keys_btn = QPushButton("API Keys")
         keys_btn.clicked.connect(lambda: self.on_open_settings(1))
         foot.addWidget(keys_btn)
+        if self.on_inspect_screen is not None:
+            map_btn = QPushButton("Map")
+            map_btn.setToolTip("Inspect Screen Map — overlay every UIA, Desktop, Taskbar & OCR box Zero sees")
+            map_btn.clicked.connect(self.on_inspect_screen)
+            foot.addWidget(map_btn)
         foot.addStretch()
         quit_btn = QPushButton("Quit")
         quit_btn.clicked.connect(self.on_quit)

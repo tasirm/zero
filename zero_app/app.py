@@ -183,6 +183,7 @@ class ZeroController:
             on_open_settings=self.open_settings,
             on_macro=self.run_macro,
             on_quit=self.quit,
+            on_inspect_screen=self.inspect_screen_map,
         )
         self.popover.apply_config(self.cfg)
         self._refresh_quota_ui()
@@ -627,36 +628,25 @@ class ZeroController:
         if self.cfg.show_captions:
             self.caption_bubble.show_caption(f'Running: "{text}"', 2600, show_cancel=True)
 
-        # 1) SMART VISUAL GUIDE / PRECISION POINTER: "how to open <app>" / "where is <app>" / "point to <app>" / "<app> kahan hai"
-        #    Draws a direct glowing curved arrow + precision reticle straight to the real taskbar icon (0 API calls!)
-        guide_m = _re.search(r"(?:how\s+to\s+(?:open|launch|start|find)|where\s+is|show\s+me|point\s+(?:to|at|on)|locate)\s+(.+)", text.strip(), _re.I)
+        # 0.9) LIVE SCREEN MAP INSPECTOR: "inspect screen" / "show screen map" / "what can you see"
+        if low_txt in ("inspect screen", "show screen map", "screen map", "what can you see", "show elements", "show boxes"):
+            self.inspect_screen_map()
+            return
+
+        # 1) SMART VISUAL LOCATOR: "where is <folder/file/button/app>" / "locate <X>" / "how to open <app>"
+        #    Checks what is VISIBLY on screen FIRST (Active Window UIA -> Desktop -> Taskbar -> Offline OCR)
+        #    and NEVER hijacks folder/file lookups into Start -> Search!
+        guide_m = _re.search(r"(?:(how\s+to\s+(?:open|launch|start|find))|where\s+is|show\s+me|point\s+(?:to|at|on)|locate)\s+(.+)", text.strip(), _re.I)
         if guide_m:
-            app_query = guide_m.group(1).strip(" ?.!'\"")
-            if self._show_visual_app_guide(app_query):
+            is_how_to = bool(guide_m.group(1))
+            app_query = guide_m.group(2).strip(" ?.!'\"")
+            if self._locate_visible_target(app_query, allow_start_fallback=is_how_to):
                 self.popover.set_task_title(text)
                 self.popover.add_step(f"▶ {text}", "#F2F4F8")
                 self.quota.record_request(self._active_provider, instant=True)
                 self._refresh_quota_ui()
                 return
-            if self.cfg.mode != "guide":
-                # Also try UIA button/tab inside the active user window!
-                from .smart_actions import universal_uia_click
-
-                ok_u, lbl_u, rect_u = universal_uia_click(self.uia, app_query, target_hwnd=self._last_user_hwnd, focus_only=False, retries=1)
-                if ok_u and rect_u:
-                    cx = (rect_u[0] + rect_u[2]) // 2 + int(self.cfg.pointer_offset_x)
-                    cy = (rect_u[1] + rect_u[3]) // 2 + int(self.cfg.pointer_offset_y)
-                    _, _, sw, sh = primary_screen_rect()
-                    clean_lbl = lbl_u.split(":", 1)[-1]
-                    self.overlay.handle_overlay_event({"kind": "clear"})
-                    self.overlay.handle_overlay_event({"kind": "highlight", "rect": rect_u, "label": clean_lbl, "color": "#38BDF8", "ttl_ms": 8000})
-                    self.overlay.handle_overlay_event({"kind": "reticle", "x": cx, "y": cy, "label": clean_lbl, "color": "#38BDF8", "ttl_ms": 8000})
-                    self.overlay.handle_overlay_event({"kind": "arrow", "x1": sw // 2, "y1": sh // 2, "x2": cx, "y2": max(10, rect_u[1] - 4), "label": clean_lbl, "color": "#38BDF8", "ttl_ms": 8000})
-                    self.overlay.handle_overlay_event({"kind": "move_companion", "x": cx, "y": cy, "label": clean_lbl, "ghost": False})
-                    self.popover.add_step(f"🎯 Pointed to '{clean_lbl}' (exact UIA)", "#34C77B")
-                    self.quota.record_request(self._active_provider, instant=True)
-                    self._refresh_quota_ui()
-                    return
+            # Not found by local UIA/Desktop/Taskbar/OCR -> fall through cleanly to Vision AI!
 
         # 2) SMART LOCAL OPEN: "open microsoft edge" launches ANY installed Windows app directly!
         open_m = _re.match(r"^(?:open|launch|start)\s+(.+)$", text.strip(), _re.I)
@@ -814,6 +804,105 @@ class ZeroController:
             self._stop_mic_and_transcribe()
         else:
             self._start_mic()
+
+    def _draw_point_guide(self, name: str, rect: tuple[int, int, int, int], source: str, color: str = "#34D399") -> None:
+        cx = (rect[0] + rect[2]) // 2 + int(self.cfg.pointer_offset_x)
+        cy = (rect[1] + rect[3]) // 2 + int(self.cfg.pointer_offset_y)
+        _, _, sw, sh = primary_screen_rect()
+        start_x = sw // 2
+        start_y = max(140, sh // 2 - 40)
+        msg = f'Found "{name}" right here ({source} · {cx}, {cy}).'
+        self.overlay.handle_overlay_event({"kind": "clear"})
+        self.overlay.handle_overlay_event({"kind": "highlight", "rect": rect, "label": name, "color": color, "ttl_ms": 9500})
+        self.overlay.handle_overlay_event({"kind": "reticle", "x": cx, "y": cy, "label": f"{name} ({cx},{cy})", "color": color, "ttl_ms": 9500})
+        self.overlay.handle_overlay_event({"kind": "arrow", "x1": start_x, "y1": start_y, "x2": cx, "y2": max(10, rect[1] - 6), "label": name, "color": color, "ttl_ms": 9500})
+        self.overlay.handle_overlay_event({"kind": "move_companion", "x": cx, "y": cy, "label": name, "ghost": False})
+        self.overlay.handle_overlay_event({"kind": "answer", "label": msg, "ttl_ms": 9500})
+        self.popover.add_step(f"🎯 {name} @ ({cx}, {cy}) · {source}", "#34C77B")
+        if self.cfg.speak_replies:
+            self.tts.speak(f"Found {name} right here.", rate=self.cfg.tts_rate)
+
+    def _locate_visible_target(self, query: str, allow_start_fallback: bool = False) -> bool:
+        """Multi-layer visual lookup: Active Window UIA -> Desktop -> Taskbar -> Offline OCR -> (optional Start)."""
+        clean_q = (query or "").strip().strip('"').strip("'").rstrip("?.!")
+        if not clean_q:
+            return False
+
+        # 1) Full-tree Active Window UIA search (ignores max_elements cap — finds the 300th folder in Explorer!)
+        fg = frontmost_window()
+        target_hwnd = (fg.hwnd if fg and fg.pid != os.getpid() and fg.hwnd else 0) or self._last_user_hwnd
+        if target_hwnd:
+            hit_u = self.uia.find_element_by_name(target_hwnd, clean_q)
+            if hit_u:
+                self._draw_point_guide(hit_u["name"], hit_u["rect"], f"UIA {hit_u['role']}", "#34D399")
+                return True
+
+        # 2) Visible Desktop icons/folders/shortcuts
+        hit_d = self.uia.find_desktop_icon(clean_q)
+        if hit_d:
+            self._draw_point_guide(hit_d["name"], hit_d["rect"], "Desktop", "#38BDF8")
+            return True
+
+        # 3) Windows taskbar pinned/running buttons
+        hit_tb = self.uia.find_taskbar_app(clean_q)
+        if hit_tb:
+            tb_name = hit_tb["name"].split(" - ")[0].strip()
+            self._draw_point_guide(tb_name, hit_tb["rect"], "Taskbar", "#38BDF8")
+            return True
+
+        # 4) Offline Windows.Media.Ocr (finds text in PDFs, images, terminals, canvas apps, remote desktops!)
+        frame = self.capturer.grab("screen", "", self.cfg.frame_max_width, self.cfg.jpeg_quality, self.cfg.blackout_password_managers, force_send=True)
+        if frame is not None:
+            from .screen_map import match_elements, ocr_frame_to_elements
+
+            ocr_els = ocr_frame_to_elements(frame, include_words=True)
+            matches = match_elements(ocr_els, clean_q, min_score=55)
+            if matches:
+                best = matches[0][1]
+                self._draw_point_guide(best.text[:48], best.rect, "OCR", "#D2F56A")
+                return True
+
+        # 5) Only suggest Start -> Search when explicitly asked "how to open <app>"
+        if allow_start_fallback:
+            return self._show_visual_app_guide(clean_q)
+        return False
+
+    def inspect_screen_map(self) -> None:
+        """Overlay all visible UIA, Desktop, Taskbar & OCR bounding boxes for pixel-level accuracy verification."""
+        self.popover.add_step("🗺 Scanning all visible UIA + Desktop + Taskbar + OCR elements...", "#38BDF8")
+
+        def _worker():
+            from .screen_map import build_scene_map
+
+            fg = frontmost_window()
+            target_hwnd = (fg.hwnd if fg and fg.pid != os.getpid() and fg.hwnd else 0) or self._last_user_hwnd
+            frame = self.capturer.grab("screen", "", self.cfg.frame_max_width, self.cfg.jpeg_quality, self.cfg.blackout_password_managers, force_send=True)
+            elements = build_scene_map(
+                self.uia,
+                frame,
+                active_hwnd=target_hwnd,
+                include_desktop=True,
+                include_taskbar=True,
+                include_ocr=True,
+            )
+            self.bridge.overlay_event.emit({"kind": "clear"})
+            color_map = {"uia": "#34D399", "desktop": "#38BDF8", "taskbar": "#FBBF24", "ocr": "#D2F56A"}
+            counts: dict[str, int] = {"uia": 0, "desktop": 0, "taskbar": 0, "ocr": 0}
+            for el in elements:
+                counts[el.source] = counts.get(el.source, 0) + 1
+            for el in elements[:48]:
+                lbl = f"#{el.id} {el.text[:18]}" if el.text else f"#{el.id}"
+                self.bridge.overlay_event.emit({
+                    "kind": "highlight",
+                    "rect": el.rect,
+                    "label": lbl,
+                    "color": color_map.get(el.source, "#38BDF8"),
+                    "ttl_ms": 6500,
+                })
+            summary = f"Map: {len(elements)} items (UIA {counts['uia']} · Desktop {counts['desktop']} · Taskbar {counts['taskbar']} · OCR {counts['ocr']})"
+            self.bridge.say_event.emit(summary)
+
+        threading.Thread(target=_worker, name="ZeroScreenMap", daemon=True).start()
 
     def _show_visual_app_guide(self, app_query: str) -> bool:
         """Scan real Windows taskbar via UIA and draw a direct curved arrow + contextual step badge."""

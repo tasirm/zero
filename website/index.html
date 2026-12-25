@@ -1,0 +1,445 @@
+﻿<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Zero — Free OpenAI Skydive Alternative for Windows 11 | Voice &amp; Screen AI Agent</title>
+  <meta name="description" content="Zero is a free, open-source OpenAI Skydive alternative for Windows 11 &amp; 10. Autonomous voice-and-screen AI agent with $0 free-tier multi-key rotation (Gemini, NVIDIA Nemotron, OpenRouter), Hinglish support, capture-excluded HUD, and 0–1 px pointer calibration. Crafted by Tasir (@tasirm)." />
+  <meta name="keywords" content="OpenAI Skydive alternative, free Skydive alternative, Skydive for Windows, DeskDive alternative, AI computer use Windows, voice PC control, Hinglish AI assistant, Gemini computer use, free desktop AI agent, MCP server Windows" />
+  <meta name="author" content="Tasir (@tasirm)" />
+  <meta name="robots" content="index, follow" />
+  <link rel="canonical" href="https://askzero.vercel.app/" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Zero Desktop AI" />
+  <meta property="og:title" content="Zero — Free OpenAI Skydive Alternative for Windows 11" />
+  <meta property="og:description" content="Autonomous $0 free-tier AI voice &amp; screen agent for Windows 11 with Hinglish understanding, multi-key rotation, Skydive-style precision cursor, and capture-excluded HUD." />
+  <meta property="og:url" content="https://askzero.vercel.app/" />
+  <meta property="og:image" content="https://askzero.vercel.app/assets/zero_icon.png" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="Zero — Free OpenAI Skydive Alternative for Windows 11" />
+  <meta name="twitter:description" content="Command Windows at the speed of voice — free Skydive alternative with Hinglish, Gemini/NVIDIA/OpenRouter key pools, and 0–1 px UIA pointer calibration." />
+  <meta name="twitter:image" content="https://askzero.vercel.app/assets/zero_icon.png" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "Zero Desktop AI",
+        "alternateName": ["Ask Zero", "Zero — Free Skydive Alternative"],
+        "url": "https://askzero.vercel.app/",
+        "downloadUrl": "https://github.com/tasirm/zero",
+        "codeRepository": "https://github.com/tasirm/zero",
+        "applicationCategory": "UtilitiesApplication",
+        "operatingSystem": "Windows 11, Windows 10",
+        "softwareVersion": "1.0.0",
+        "description": "Free open-source autonomous voice and screen AI agent for Windows 11 — an affordable $0 alternative to OpenAI Skydive and DeskDive with Hinglish understanding, multi-key API rotation, and capture-excluded HUD.",
+        "author": {
+          "@type": "Person",
+          "name": "Tasir",
+          "url": "https://github.com/tasirm"
+        },
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "What is the best free alternative to OpenAI Skydive for Windows?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Zero (by Tasir, @tasirm) is a free open-source Windows 11 & 10 alternative to OpenAI Skydive. It includes a Skydive-style precision cursor, capture-excluded HUD (WDA_EXCLUDEFROMCAPTURE), multi-key rotation across free-tier Gemini, NVIDIA Nemotron, and OpenRouter keys, zero-API instant Windows actions, and Hinglish voice support."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does Zero understand Hinglish and Indian English?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. Zero includes built-in Hinglish and Indian English understanding (en-IN) so you can speak naturally like 'bhai Edge kholo', 'volume kam karo', 'notepad mein hello likho', or 'edge kahan hai'."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How accurate is Zero's pointer calibration?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Zero combines live Windows UI Automation with dynamic taskbar cache invalidation, rounded SendInput mapping, optional 1:1 native capture, and a Test Crosshair offset tool — measured at 0–1 px round-trip accuracy on Windows 11."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+  <link rel="icon" type="image/png" href="assets/zero_icon.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="bg-aura" aria-hidden="true"></div>
+
+  <!-- Navbar -->
+  <header class="nav">
+    <div class="container nav-inner">
+      <a class="brand" href="#top">
+        <img src="assets/zero_icon.png" alt="Zero" class="brand-icon" />
+        <span>Zero</span>
+        <span class="badge-ver">v1.0</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#how">How it works</a>
+        <a href="#features">Features</a>
+        <a href="#pools">Multi-Key Pools</a>
+        <a href="#compare">Compare</a>
+        <a href="#faq">FAQ</a>
+        <a href="#mcp">MCP</a>
+      </nav>
+      <div class="nav-actions">
+        <a class="btn btn-github btn-sm" href="https://github.com/tasirm/zero" target="_blank" rel="noreferrer" aria-label="Zero on GitHub (@tasirm)">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>
+          </svg>
+          <span>GitHub</span>
+        </a>
+        <a class="btn btn-primary btn-sm" href="#start">Launch Zero</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero Section (Skydive editorial + DeskDive sharpness) -->
+    <section class="hero container">
+      <div class="hero-copy">
+        <div class="eyebrow">
+          <span class="pulse-dot"></span>
+          Free OpenAI Skydive Alternative · Crafted by Tasir (@tasirm)
+        </div>
+        <h1>Command Windows<br /><span class="gradient-text">at the speed of voice.</span></h1>
+        <p class="hero-sub">
+          <strong>Zero</strong> is the open-source, <strong>$0 free-tier alternative to OpenAI Skydive</strong> for Windows 11 —
+          with <strong>Hinglish &amp; Indian English</strong> voice commands, multi-key rotation (Gemini, NVIDIA Nemotron, OpenRouter),
+          <strong>capture-excluded HUD</strong>, and <strong>0–1 px calibrated pointer</strong> accuracy.
+        </p>
+        <div class="hero-ctas">
+          <a class="btn btn-primary" href="https://github.com/tasirm/zero" target="_blank" rel="noreferrer">View on GitHub</a>
+          <a class="btn btn-ghost" href="#compare">Compare vs Skydive &amp; DeskDive</a>
+        </div>
+        <div class="hero-stats">
+          <div class="stat"><strong>$0</strong><span>Free-tier smart guard</span></div>
+          <div class="stat"><strong>0–1 px</strong><span>Calibrated UIA pointer</span></div>
+          <div class="stat"><strong>27/27</strong><span>Verified tests passing</span></div>
+          <div class="stat"><strong>0x11</strong><span>HUD hidden from AI</span></div>
+        </div>
+      </div>
+
+      <!-- Interactive Live Desktop Demo Mockup -->
+      <div class="hero-demo">
+        <div class="desktop-frame">
+          <div class="desktop-topbar">
+            <div class="dots"><i></i><i></i><i></i></div>
+            <span class="win-title">Windows 11 Desktop · Live Simulation</span>
+            <div class="mini-dock-sim" id="simDock">
+              <span class="dock-dot" id="simDockDot"></span>
+              <img src="assets/zero_icon.png" alt="" />
+              <span>■</span>
+            </div>
+          </div>
+
+          <div class="desktop-canvas" id="simCanvas">
+            <!-- SVG Curved Bezier Guide Arrow -->
+            <svg class="guide-svg" viewBox="0 0 600 320" preserveAspectRatio="none">
+              <defs>
+                <filter id="glow">
+                  <feGaussianBlur stdDeviation="3.5" result="blur" />
+                  <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
+                </filter>
+              </defs>
+              <path id="simArrow" d="M 300 130 Q 290 220 264 268" fill="none" stroke="#38BDF8" stroke-width="3.5" stroke-linecap="round" filter="url(#glow)" opacity="0" />
+              <circle id="simRing" cx="264" cy="284" r="22" fill="rgba(56,189,248,0.18)" stroke="#38BDF8" stroke-width="2.5" opacity="0" />
+            </svg>
+
+            <!-- Floating Simulated Zero Answer Card -->
+            <div class="sim-answer" id="simAnswer">
+              <span class="sim-answer-tag">ZERO GUIDE</span>
+              <p id="simAnswerText">Click any command below to watch Zero act.</p>
+            </div>
+
+            <!-- Simulated App Windows -->
+            <div class="sim-win sim-win-left" id="simWinLeft">
+              <div class="sw-bar">Notepad</div>
+              <div class="sw-body" id="simNotepadText">Ready for voice dictation...</div>
+            </div>
+
+            <!-- Simulated Companion Cursor -->
+            <div class="sim-cursor" id="simCursor" style="left: 48%; top: 42%;">
+              <svg width="20" height="24" viewBox="0 0 20 24">
+                <path d="M1 1 L17 11 L9 13 L6 22 Z" fill="#F8FAFC" stroke="#38BDF8" stroke-width="1.8" stroke-linejoin="round" />
+              </svg>
+            </div>
+
+            <!-- Simulated Live Caption Bubble -->
+            <div class="sim-caption" id="simCaption">
+              <span id="simCaptionText">Listening...</span>
+              <span class="sim-cap-lat" id="simLatency">0 ms · 0 API</span>
+            </div>
+
+            <!-- Simulated Windows 11 Taskbar -->
+            <div class="sim-taskbar">
+              <div class="tb-btn" data-tb="start" title="Start">⊞</div>
+              <div class="tb-search" data-tb="search">Search</div>
+              <div class="tb-btn tb-edge" data-tb="edge" title="Microsoft Edge">E</div>
+              <div class="tb-btn" data-tb="files" title="File Explorer">📁</div>
+              <div class="tb-btn" data-tb="calc" title="Calculator">🧮</div>
+              <div class="tb-btn" data-tb="zero" title="Zero">
+                <img src="assets/zero_icon.png" alt="" />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Interactive Command Chips -->
+        <div class="demo-chips">
+          <button class="chip active" data-cmd="guide-edge">“edge kahan hai”</button>
+          <button class="chip" data-cmd="write-note">“notepad mein hello likho”</button>
+          <button class="chip" data-cmd="guide-calc">“where is calculator”</button>
+          <button class="chip" data-cmd="volume">“volume 50%”</button>
+          <button class="chip" data-cmd="ocr">“read text on screen”</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- How Zero Works (Skydive pipeline section) -->
+    <section id="how" class="section container">
+      <div class="section-head">
+        <span class="kicker">Architecture</span>
+        <h2>Always listening. Zero wasted clicks.</h2>
+        <p>Zero intercepts common actions locally in milliseconds and only invokes your free AI key pool when real visual reasoning is needed.</p>
+      </div>
+      <div class="pipeline">
+        <div class="pipe-step">
+          <div class="pipe-num">01</div>
+          <h3>Hear &amp; Gate</h3>
+          <p>Continuous VAD with 0.5s pre-buffer, RMS noise gate, anti-hallucination prompt, and optional <code>"Zero"</code> wake word.</p>
+        </div>
+        <div class="pipe-arrow">→</div>
+        <div class="pipe-step">
+          <div class="pipe-num">02</div>
+          <h3>Route Smartly</h3>
+          <p>Zero-API UIA clicker, app resolver &amp; system commands run first. Complex requests use Dual-Profile routing (<code>Fast</code> vs <code>Reasoning</code>).</p>
+        </div>
+        <div class="pipe-arrow">→</div>
+        <div class="pipe-step">
+          <div class="pipe-num">03</div>
+          <h3>See Cleanly</h3>
+          <p><code>WDA_EXCLUDEFROMCAPTURE</code> hides Zero’s own HUD, while password managers are blacked out before leaving your PC.</p>
+        </div>
+        <div class="pipe-arrow">→</div>
+        <div class="pipe-step">
+          <div class="pipe-num">04</div>
+          <h3>Act &amp; Verify</h3>
+          <p>Focus guard prevents self-typing, curved Bezier arrows guide you visually, and before/after hashes verify every click.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Speed Modes (Skydive Default / Fastest inspired) -->
+    <section class="section container">
+      <div class="speed-panel">
+        <div class="speed-copy">
+          <span class="kicker">Speed Modes</span>
+          <h2>Tune speed, battery &amp; quota in one click.</h2>
+          <p>Switch effortlessly right from the Zero popover — powered by a persistent capture handle and automatic low-battery idle scaling.</p>
+          <div class="speed-tabs" role="tablist">
+            <button class="speed-tab" data-speed="eco">Eco</button>
+            <button class="speed-tab active" data-speed="balanced">Balanced</button>
+            <button class="speed-tab" data-speed="turbo">Turbo</button>
+          </div>
+        </div>
+        <div class="speed-metrics">
+          <div class="metric-card"><span>Capture Rate</span><strong id="spFps">1.5 fps</strong></div>
+          <div class="metric-card"><span>Resolution</span><strong id="spRes">1280 px</strong></div>
+          <div class="metric-card"><span>JPEG Quality</span><strong id="spQual">74%</strong></div>
+          <div class="metric-card"><span>Best For</span><strong id="spBest">Daily driver</strong></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Features Grid -->
+    <section id="features" class="section container">
+      <div class="section-head">
+        <span class="kicker">Capabilities</span>
+        <h2>Built to outperform on real Windows laptops.</h2>
+        <p>Every feature runs cleanly with low RAM usage — engineered and tested on an everyday Intel i5 / 8 GB laptop.</p>
+      </div>
+      <div class="feature-grid">
+        <article class="fcard">
+          <div class="ficon">⚡</div>
+          <h3>Zero-API Instant Engine</h3>
+          <p>Open any app (Start Menu <code>.lnk</code> + typos), click UIA buttons by name, control media/volume/brightness, browser &amp; VS Code shortcuts — instant &amp; free.</p>
+        </article>
+        <article class="fcard">
+          <div class="ficon">🧭</div>
+          <h3>Curved Taskbar Guide Arrows</h3>
+          <p>Ask “how to open Edge” in Guide mode and Zero sweeps a glowing curved Bezier arrow right to the real Windows 11 taskbar icon with step badges.</p>
+        </article>
+        <article class="fcard">
+          <div class="ficon">🎙️</div>
+          <h3>Hands-Free Voice + Barge-In</h3>
+          <p>Always-listening mode with silence auto-send, natural Edge Neural TTS voices, live caption bubble, and mid-task voice interruption to redirect live.</p>
+        </article>
+        <article class="fcard">
+          <div class="ficon">🔴</div>
+          <h3>Gemini Live Streaming</h3>
+          <p>Toggle <strong>Live</strong> in the popover to stream frames in a single bidirectional Gemini Live WebSocket session for Skydive-style responsiveness.</p>
+        </article>
+        <article class="fcard">
+          <div class="ficon">🪟</div>
+          <h3>Tiling, Workspaces &amp; Files</h3>
+          <p>Snap apps side-by-side, save &amp; restore full window layouts, find your latest PDF, organize Downloads with one-command undo, and set toast timers.</p>
+        </article>
+        <article class="fcard">
+          <div class="ficon">📱</div>
+          <h3>Mini-Dock &amp; Phone Remote</h3>
+          <p>Park the draggable translucent Mini-Dock at your screen edge — or trigger commands &amp; Emergency Stop from your phone over token-protected Wi-Fi.</p>
+        </article>
+      </div>
+    </section>
+
+    <!-- Interactive Multi-Key Pool Visualizer -->
+    <section id="pools" class="section container">
+      <div class="section-head">
+        <span class="kicker">Multi-Key Smart Guard</span>
+        <h2>Encrypted pools for Gemini, NVIDIA &amp; OpenRouter.</h2>
+        <p>All keys live encrypted in Windows Credential Manager. Hit <code>429</code>? Zero cools down that key and seamlessly rotates to the next healthy key or provider.</p>
+      </div>
+      <div class="pool-demo">
+        <div class="pool-controls">
+          <div class="seg-toggle">
+            <button class="seg-btn active" data-rot="failover">Failover</button>
+            <button class="seg-btn" data-rot="round-robin">Round-Robin</button>
+          </div>
+          <button class="btn btn-primary btn-sm" id="simReqBtn">Send Request</button>
+          <button class="btn btn-ghost btn-sm" id="sim429Btn">Simulate 429</button>
+          <button class="btn btn-ghost btn-sm" id="simResetBtn">Reset</button>
+        </div>
+        <div class="pool-list" id="poolList">
+          <div class="pool-item active" data-idx="0"><span class="pk-dot"></span><strong>Gemini · Personal</strong><code>AQ.A••••hhIQ</code><span class="pk-stat">Active · 12 used</span></div>
+          <div class="pool-item" data-idx="1"><span class="pk-dot"></span><strong>Gemini · Work</strong><code>AIza••••9f2a</code><span class="pk-stat">Ready · 0 used</span></div>
+          <div class="pool-item" data-idx="2"><span class="pk-dot"></span><strong>NVIDIA Nemotron</strong><code>nvap••••4c1d</code><span class="pk-stat">Backup · 0 used</span></div>
+          <div class="pool-item" data-idx="3"><span class="pk-dot"></span><strong>OpenRouter Free</strong><code>sk-o••••09cf</code><span class="pk-stat">Fallback · 0 used</span></div>
+        </div>
+        <div class="pool-log" id="poolLog">Ready — click <strong>Send Request</strong> or <strong>Simulate 429</strong> to watch live rotation.</div>
+      </div>
+    </section>
+
+    <!-- Side-by-Side Comparison -->
+    <section id="compare" class="section container">
+      <div class="section-head">
+        <span class="kicker">Comparison</span>
+        <h2>Zero vs Skydive vs DeskDive</h2>
+        <p>Honest tradeoffs — choose the tool that fits your OS, workflow, and budget.</p>
+      </div>
+      <div class="table-wrap">
+        <table class="compare-table">
+          <thead>
+            <tr>
+              <th>Feature</th>
+              <th class="col-zero">Zero (by Tasir)</th>
+              <th>OpenAI Skydive</th>
+              <th>DeskDive</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>Monthly Cost</strong></td><td class="col-zero"><strong>$0</strong> (free-tier + zero-API)</td><td>$100 – $500/mo (Pro/Business)</td><td>$0 software + API / Ollama</td></tr>
+            <tr><td><strong>Model Choice</strong></td><td class="col-zero">Any (Gemini, Nemotron, OpenRouter, Ollama)</td><td>OpenAI only (GPT-6.1 Terra)</td><td>DeepSeek, Gemini Live, Ollama</td></tr>
+            <tr><td><strong>Multi-Key Pool</strong></td><td class="col-zero"><strong>Yes</strong> (Failover + Round-Robin)</td><td>No</td><td>No</td></tr>
+            <tr><td><strong>Hinglish &amp; Indian English</strong></td><td class="col-zero"><strong>Yes</strong> (<code>en-IN</code> + instant commands)</td><td>English-focused</td><td>No</td></tr>
+            <tr><td><strong>Pointer Calibration</strong></td><td class="col-zero"><strong>0–1 px UIA</strong> + Test Crosshair</td><td>Built-in</td><td>Standard</td></tr>
+            <tr><td><strong>HUD Excluded From Capture</strong></td><td class="col-zero">Yes (<code>WDA_EXCLUDEFROMCAPTURE</code>)</td><td>Yes</td><td>Yes</td></tr>
+            <tr><td><strong>Zero-API Windows Actions</strong></td><td class="col-zero"><strong>Full suite</strong> (UIA, media, tiling, files)</td><td>No</td><td>Minimal</td></tr>
+            <tr><td><strong>MCP Server</strong></td><td class="col-zero">Yes (<code>igris_mcp</code>)</td><td>No</td><td>Yes (<code>deskdive mcp</code>)</td></tr>
+            <tr><td><strong>Binary Size / Stack</strong></td><td class="col-zero">Python + PySide6 (~100 MB venv)</td><td>ChatGPT desktop app</td><td><strong>~15 MB Rust binary</strong></td></tr>
+            <tr><td><strong>Platforms</strong></td><td class="col-zero">Windows 11 / 10</td><td>macOS &amp; Windows</td><td>Linux, macOS, Windows</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Safety Section (Skydive + DeskDive inspired) -->
+    <section id="safety" class="section container">
+      <div class="section-head">
+        <span class="kicker">Safety &amp; Privacy</span>
+        <h2>Autonomous speed, local control.</h2>
+        <p>Built with hard local guardrails that keep your credentials, mouse, and screen under your authority at all times.</p>
+      </div>
+      <div class="safety-grid">
+        <div class="scard"><h3>Kill Switch — Esc × 2</h3><p>Stops execution, interrupts voice, and releases every held key instantly. Or just say <strong>“stop”</strong>.</p></div>
+        <div class="scard"><h3>Password Manager Blackout</h3><p>1Password, Bitwarden, KeePassXC, Dashlane, LastPass, Proton Pass &amp; Credential Manager are blacked out before leaving your PC.</p></div>
+        <div class="scard"><h3>Encrypted Key Vault</h3><p>Zero plaintext keys. Every Gemini, OpenRouter, and NVIDIA key is stored in Windows Credential Manager (DPAPI fallback).</p></div>
+        <div class="scard"><h3>Focus &amp; Takeover Guard</h3><p>Never types into its own input box, and moving your mouse pauses Drive mode so you always win control.</p></div>
+      </div>
+    </section>
+
+    <!-- FAQ Section (SEO rich snippets for Skydive alternatives) -->
+    <section id="faq" class="section container">
+      <div class="section-head">
+        <span class="kicker">FAQ</span>
+        <h2>Common questions about Zero &amp; Skydive alternatives.</h2>
+        <p>Everything you need to know before replacing expensive desktop AI subscriptions.</p>
+      </div>
+      <div class="faq-grid">
+        <div class="scard"><h3>What is the best free OpenAI Skydive alternative for Windows?</h3><p>Zero (<code>github.com/tasirm/zero</code>) is free software designed for Windows 11 &amp; 10 with a Skydive-style precision cursor, capture-excluded HUD, multi-key free-tier rotation, and local zero-API automation.</p></div>
+        <div class="scard"><h3>Does Zero work in Hinglish and Indian English?</h3><p>Yes — say <strong>“bhai Edge kholo”</strong>, <strong>“volume kam karo”</strong>, <strong>“notepad mein hello likho”</strong>, or <strong>“edge kahan hai”</strong> and Zero acts locally in milliseconds.</p></div>
+        <div class="scard"><h3>How accurate is the pointer on Windows 11?</h3><p>Zero invalidates Windows 11’s centered taskbar cache dynamically, rounds <code>SendInput</code> coordinates accurately, sends live UIA <code>#N</code> elements, and includes a <strong>Test Crosshair</strong> calibration tool (<strong>0–1 px</strong> measured).</p></div>
+        <div class="scard"><h3>Can I run Zero on an 8 GB RAM laptop?</h3><p>Yes. Zero is built and verified on an everyday Intel i5-5300U laptop with 8 GB RAM and integrated graphics.</p></div>
+      </div>
+    </section>
+
+    <!-- MCP & Quick Start Code Section (DeskDive developer vibe) -->
+    <section id="mcp" class="section container">
+      <div class="section-head">
+        <span class="kicker">Developer Ready</span>
+        <h2>Connect Zero to Claude Code, Cursor &amp; Codex.</h2>
+        <p>Expose your desktop safely over stdio JSON-RPC with <code>igris_mcp</code>.</p>
+      </div>
+      <div class="code-card" id="start">
+        <div class="code-tabs">
+          <button class="ctab active" data-code="launch">Install &amp; Launch</button>
+          <button class="ctab" data-code="mcp">MCP Config</button>
+          <button class="ctab" data-code="test">Run Tests</button>
+          <button class="copy-btn" id="copyCodeBtn">Copy</button>
+        </div>
+        <pre><code id="codeBlock">git clone https://github.com/tasirm/zero.git
+cd zero
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\launch.bat</code></pre>
+      </div>
+    </section>
+  </main>
+
+  <!-- Footer -->
+  <footer class="footer container">
+    <div class="footer-inner">
+      <div class="brand">
+        <img src="assets/zero_icon.png" alt="Zero" class="brand-icon" />
+        <span>Zero</span>
+      </div>
+      <p class="footer-credit">
+        Crafted by <strong>Tasir</strong> (<a href="https://github.com/tasirm" target="_blank" rel="noreferrer">@tasirm</a>) · <a href="https://github.com/tasirm/zero" target="_blank" rel="noreferrer">GitHub Repo</a> · Zero Desktop AI for Windows 11<br />
+        <span>Powered by the open-source <a href="https://github.com/walidboulanouar/freefall" target="_blank" rel="noreferrer">Freefall</a> brain engine (MIT).</span>
+      </p>
+    </div>
+  </footer>
+
+  <script src="script.js"></script>
+</body>
+</html>

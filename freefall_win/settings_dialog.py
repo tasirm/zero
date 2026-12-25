@@ -1,0 +1,747 @@
+"""Full tabbed Settings & Onboarding dialog: Models/$0 Guard, Encrypted API Keys,
+Voice & Hotkeys, Safety & Privacy, Macros & Per-App Notes, and History/Latency."""
+
+from __future__ import annotations
+
+import datetime
+from typing import Callable
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDoubleSpinBox,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .config import (
+    AppConfig,
+    MODEL_PRESETS,
+    load_app_notes,
+    load_history,
+    save_app_notes,
+)
+from .credentials import _ensure_migrated, delete_key, get_key, key_pool, set_key
+from .quota import QuotaGuard
+
+
+class SettingsDialog(QDialog):
+    def __init__(
+        self,
+        cfg: AppConfig,
+        quota: QuotaGuard,
+        on_save: Callable[[AppConfig, bool], None],
+        initial_tab: int = 0,
+        parent=None,
+        diagnostics_fn: Callable[[], list[dict]] | None = None,
+        on_repair_brain: Callable[[], None] | None = None,
+        remote_url: str = "",
+        routines_list: list[str] | None = None,
+        on_delete_routine: Callable[[str], None] | None = None,
+        on_test_calibration: Callable[[int, int], None] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.cfg = cfg
+        self.quota = quota
+        self.on_save = on_save
+        self._diagnostics_fn = diagnostics_fn
+        self._on_repair_brain = on_repair_brain
+        self._remote_url = remote_url
+        self._routines_list = routines_list or []
+        self._on_delete_routine = on_delete_routine
+        self._on_test_calibration = on_test_calibration
+        self._key_inputs: dict[str, QLineEdit] = {}
+        self._key_status: dict[str, QLabel] = {}
+
+        self.setWindowTitle("Zero Settings")
+        self.resize(740, 620)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(12)
+
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._build_models_tab(), "Models & $0")
+        self.tabs.addTab(self._build_keys_tab(), "API Keys")
+        self.tabs.addTab(self._build_voice_tab(), "Voice & Extras")
+        self.tabs.addTab(self._build_safety_tab(), "Safety & Privacy")
+        self.tabs.addTab(self._build_macros_tab(), "Macros & Notes")
+        self.tabs.addTab(self._build_history_tab(), "History & Latency")
+        self.tabs.addTab(self._build_diagnostics_tab(), "Diagnostics")
+        self.tabs.addTab(self._build_about_tab(), "About")
+        self.tabs.setCurrentIndex(max(0, min(7, initial_tab)))
+        root.addWidget(self.tabs, 1)
+
+        foot = QHBoxLayout()
+        note = QLabel("Keys are encrypted in Windows Credential Manager · Never written to plaintext files.")
+        note.setStyleSheet("color: #98A1B3; font-size: 11px;")
+        foot.addWidget(note)
+        foot.addStretch()
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        foot.addWidget(cancel_btn)
+        save_btn = QPushButton("Save & Apply")
+        save_btn.setObjectName("PrimaryBtn")
+        save_btn.clicked.connect(self._save)
+        foot.addWidget(save_btn)
+        root.addLayout(foot)
+
+    # ---------------- Tab 0: Models & $0 Free-Tier Guard ----------------
+    def _build_models_tab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(12)
+
+        banner = QFrame()
+        banner.setObjectName("SubCard")
+        bl = QVBoxLayout(banner)
+        bl.setContentsMargins(12, 10, 12, 10)
+        btitle = QLabel("💡 Best $0 setup for your PC (i5-5300U · 8 GB RAM)")
+        btitle.setStyleSheet("font-weight: 700; color: #34C77B;")
+        bbody = QLabel(
+            "Use Gemini 3.5 Flash-Lite (free AI Studio key) as primary + Gemini 3.1 Flash-Lite or OpenRouter Free as backup, "
+            "with Strictly Free Mode ON and Decider set to Local. Heavy local Ollama models are too slow on 8 GB RAM."
+        )
+        bbody.setWordWrap(True)
+        bbody.setStyleSheet("color: #98A1B3; font-size: 12px;")
+        bl.addWidget(btitle)
+        bl.addWidget(bbody)
+        layout.addWidget(banner)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        self.strict_free_chk = QCheckBox("Strictly Free Mode (block all paid models & paid deciders)")
+        self.strict_free_chk.setChecked(self.cfg.strictly_free_mode)
+        form.addRow("", self.strict_free_chk)
+
+        self.provider_combo = QComboBox()
+        self.provider_combo.setEditable(True)
+        for p in MODEL_PRESETS:
+            self.provider_combo.addItem(p["label"], p["id"])
+        idx = self.provider_combo.findData(self.cfg.provider)
+        if idx >= 0:
+            self.provider_combo.setCurrentIndex(idx)
+        else:
+            self.provider_combo.setCurrentText(self.cfg.provider)
+        form.addRow("Primary model:", self.provider_combo)
+
+        self.fallback_combo = QComboBox()
+        self.fallback_combo.setEditable(True)
+        self.fallback_combo.addItem("None", "")
+        for p in MODEL_PRESETS:
+            if p["free"] and p["vendor"] != "fake":
+                self.fallback_combo.addItem(p["label"], p["id"])
+        fidx = self.fallback_combo.findData(self.cfg.fallback_provider)
+        if fidx >= 0:
+            self.fallback_combo.setCurrentIndex(fidx)
+        else:
+            self.fallback_combo.setCurrentText(self.cfg.fallback_provider)
+        form.addRow("Backup model (429):", self.fallback_combo)
+
+        self.autofb_chk = QCheckBox("Auto-switch to backup model on HTTP 429 rate limit")
+        self.autofb_chk.setChecked(self.cfg.auto_fallback_on_429)
+        form.addRow("", self.autofb_chk)
+
+        self.decider_combo = QComboBox()
+        self.decider_combo.addItem("Local heuristics (FREE · offline · recommended)", "local")
+        self.decider_combo.addItem("Structured Gemini Flash-Lite (uses free quota)", "structured:gemini:gemini-3.5-flash-lite")
+        self.decider_combo.addItem("OpenAI GPT-6 Luna (PAID)", "openai:gpt-6-luna")
+        didx = self.decider_combo.findData(self.cfg.decider)
+        if didx >= 0:
+            self.decider_combo.setCurrentIndex(didx)
+        form.addRow("Safety decider:", self.decider_combo)
+
+        self.max_width_spin = QSpinBox()
+        self.max_width_spin.setRange(640, 1920)
+        self.max_width_spin.setSingleStep(160)
+        self.max_width_spin.setValue(self.cfg.frame_max_width)
+        self.max_width_spin.setSuffix(" px (lower = faster & fewer tokens)")
+        form.addRow("Frame width:", self.max_width_spin)
+
+        self.fps_spin = QDoubleSpinBox()
+        self.fps_spin.setRange(0.5, 4.0)
+        self.fps_spin.setSingleStep(0.5)
+        self.fps_spin.setValue(self.cfg.frame_fps)
+        self.fps_spin.setSuffix(" fps")
+        form.addRow("Capture rate:", self.fps_spin)
+
+        self.theme_combo = QComboBox()
+        self.theme_combo.addItem("Dark", "dark")
+        self.theme_combo.addItem("Light", "light")
+        self.theme_combo.setCurrentIndex(0 if self.cfg.theme == "dark" else 1)
+        form.addRow("Theme:", self.theme_combo)
+
+        layout.addLayout(form)
+        layout.addStretch()
+        return w
+
+    # ---------------- Tab 1: Multi-Key Pools (Gemini, OpenRouter, NVIDIA Nemotron) ----------------
+    def _build_keys_tab(self) -> QWidget:
+        from PySide6.QtWidgets import QScrollArea
+
+        _ensure_migrated()
+        outer = QWidget()
+        ol = QVBoxLayout(outer)
+        ol.setContentsMargins(10, 10, 10, 10)
+        ol.setSpacing(8)
+
+        top = QHBoxLayout()
+        info = QLabel("Encrypted multi-key pools (Windows Credential Manager). Never written to plaintext.")
+        info.setStyleSheet("color: #969CB0; font-size: 11.5px;")
+        top.addWidget(info, 1)
+        top.addWidget(QLabel("Rotation:"))
+        self.rotation_combo = QComboBox()
+        self.rotation_combo.addItem("Failover (switch on 429)", "failover")
+        self.rotation_combo.addItem("Round-Robin (load balance)", "round-robin")
+        self.rotation_combo.setCurrentIndex(1 if self.cfg.key_rotation_mode == "round-robin" else 0)
+        top.addWidget(self.rotation_combo)
+        ol.addLayout(top)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QWidget()
+        layout = QVBoxLayout(inner)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(10)
+
+        self._pool_containers: dict[str, QVBoxLayout] = {}
+        self._pool_label_inputs: dict[str, QLineEdit] = {}
+        self._pool_key_inputs: dict[str, QLineEdit] = {}
+
+        pool_specs = [
+            ("gemini", "Google Gemini Pool (aistudio.google.com/apikey)"),
+            ("openrouter", "OpenRouter Pool (openrouter.ai/keys)"),
+            ("nvidia", "NVIDIA Nemotron / NIM Pool (build.nvidia.com)"),
+        ]
+        for vendor, title_text in pool_specs:
+            card = QFrame()
+            card.setObjectName("SubCard")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(12, 10, 12, 10)
+            cl.setSpacing(6)
+
+            hdr = QLabel(title_text)
+            hdr.setStyleSheet("font-weight: 700; font-size: 12.5px; color: #F3F4F8;")
+            cl.addWidget(hdr)
+
+            list_box = QVBoxLayout()
+            list_box.setSpacing(4)
+            cl.addLayout(list_box)
+            self._pool_containers[vendor] = list_box
+            self._refresh_pool_list(vendor)
+
+            add_row = QHBoxLayout()
+            lbl_inp = QLineEdit()
+            lbl_inp.setPlaceholderText("Label (e.g. Personal, Work)")
+            lbl_inp.setFixedWidth(155)
+            add_row.addWidget(lbl_inp)
+            key_inp = QLineEdit()
+            key_inp.setEchoMode(QLineEdit.EchoMode.Password)
+            key_inp.setPlaceholderText("Paste API key to add to pool...")
+            add_row.addWidget(key_inp, 1)
+            abtn = QPushButton("Add Key")
+            abtn.setObjectName("PrimaryBtn")
+            abtn.clicked.connect(lambda _c=False, v=vendor: self._add_pool_key(v))
+            add_row.addWidget(abtn)
+            cl.addLayout(add_row)
+
+            self._pool_label_inputs[vendor] = lbl_inp
+            self._pool_key_inputs[vendor] = key_inp
+            layout.addWidget(card)
+
+        layout.addStretch()
+        scroll.setWidget(inner)
+        ol.addWidget(scroll, 1)
+        return outer
+
+    def _refresh_pool_list(self, vendor: str) -> None:
+        box = self._pool_containers[vendor]
+        while box.count():
+            item = box.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        entries = key_pool.list_entries(vendor)
+        if not entries:
+            empty = QLabel("No keys saved yet.")
+            empty.setStyleSheet("color: #6B7085; font-size: 11px;")
+            box.addWidget(empty)
+            return
+        for ent in entries:
+            row_w = QWidget()
+            rl = QHBoxLayout(row_w)
+            rl.setContentsMargins(0, 2, 0, 2)
+            rl.setSpacing(8)
+            status_col = "#34C77B" if ent["cooldown_s"] == 0 and ent["last_status"] == "OK" else "#F5A623"
+            if ent["last_status"] == "Invalid":
+                status_col = "#F0475E"
+            badge = "● " if ent["active"] else "  "
+            txt = QLabel(f"{badge}{ent['label']}   {ent['masked']}   ·   {ent['used_today']} today   ·   {ent['last_status']}")
+            txt.setStyleSheet(f"color: {status_col}; font-size: 11.5px;")
+            rl.addWidget(txt, 1)
+            rm = QPushButton("Remove")
+            rm.setFixedHeight(24)
+            rm.clicked.connect(lambda _c=False, v=vendor, kid=ent["id"]: self._remove_pool_key(v, kid))
+            rl.addWidget(rm)
+            box.addWidget(row_w)
+
+    def _add_pool_key(self, vendor: str) -> None:
+        sec = self._pool_key_inputs[vendor].text().strip()
+        lbl = self._pool_label_inputs[vendor].text().strip()
+        if not sec:
+            return
+        key_pool.add_key(vendor, sec, label=lbl)
+        self._pool_key_inputs[vendor].clear()
+        self._pool_label_inputs[vendor].clear()
+        self._refresh_pool_list(vendor)
+
+    def _remove_pool_key(self, vendor: str, key_id: str) -> None:
+        key_pool.remove_key(vendor, key_id)
+        self._refresh_pool_list(vendor)
+
+    # ---------------- Tab 2: Voice & Hotkeys ----------------
+    def _build_voice_tab(self) -> QWidget:
+        w = QWidget()
+        form = QFormLayout(w)
+        form.setContentsMargins(16, 16, 16, 16)
+        form.setSpacing(12)
+
+        self.always_chk = QCheckBox("Always Listening mode (hands-free continuous mic, no hotkey needed)")
+        self.always_chk.setChecked(self.cfg.always_listening)
+        form.addRow("", self.always_chk)
+
+        self.wake_edit = QLineEdit(self.cfg.wake_word)
+        self.wake_edit.setPlaceholderText("Optional (e.g. 'zero' or 'hey zero'). Blank = act on every spoken command")
+        form.addRow("Wake word:", self.wake_edit)
+
+        self.stt_combo = QComboBox()
+        self.stt_combo.addItem("Windows Built-In Speech (100% FREE · Offline)", "windows-local")
+        self.stt_combo.addItem("Gemini 3.5 Flash-Lite Audio (FREE Tier · Higher Accuracy)", "gemini")
+        self.stt_combo.addItem("Off (text only)", "off")
+        sidx = self.stt_combo.findData(self.cfg.stt_backend)
+        if sidx >= 0:
+            self.stt_combo.setCurrentIndex(sidx)
+        form.addRow("Speech-to-text:", self.stt_combo)
+
+        self.hinglish_chk = QCheckBox("Hinglish & Indian English mode (understands 'Edge kholo', 'volume kam karo', etc.)")
+        self.hinglish_chk.setChecked(self.cfg.hinglish_mode)
+        form.addRow("", self.hinglish_chk)
+
+        self.lang_combo = QComboBox()
+        self.lang_combo.setEditable(True)
+        for label, code in [
+            ("Indian English / Hinglish (en-IN)", "en-IN"),
+            ("Hinglish Explicit (hinglish)", "hinglish"),
+            ("US English (en-US)", "en-US"),
+            ("Hindi (hi-IN)", "hi-IN"),
+        ]:
+            self.lang_combo.addItem(label, code)
+        lidx = self.lang_combo.findData(self.cfg.stt_language)
+        if lidx >= 0:
+            self.lang_combo.setCurrentIndex(lidx)
+        else:
+            self.lang_combo.setCurrentText(self.cfg.stt_language)
+        form.addRow("Voice language:", self.lang_combo)
+
+        self.speak_chk = QCheckBox("Speak replies out loud (FREE voice)")
+        self.speak_chk.setChecked(self.cfg.speak_replies)
+        form.addRow("", self.speak_chk)
+
+        self.neural_chk = QCheckBox("Use natural Edge Neural TTS (falls back to offline Windows SAPI)")
+        self.neural_chk.setChecked(self.cfg.use_neural_tts)
+        form.addRow("", self.neural_chk)
+
+        self.voice_combo = QComboBox()
+        for label, vid in [
+            ("Aria (US Female · Natural)", "en-US-AriaNeural"),
+            ("Andrew (US Male · Natural)", "en-US-AndrewMultilingualNeural"),
+            ("Neerja (India English · Female)", "en-IN-NeerjaNeural"),
+            ("Prabhat (India English · Male)", "en-IN-PrabhatNeural"),
+            ("Libby (UK Female)", "en-GB-LibbyNeural"),
+        ]:
+            self.voice_combo.addItem(label, vid)
+        vidx = self.voice_combo.findData(self.cfg.neural_voice)
+        if vidx >= 0:
+            self.voice_combo.setCurrentIndex(vidx)
+        form.addRow("Neural voice:", self.voice_combo)
+
+        self.dock_chk = QCheckBox("Show Floating Mini-Dock (draggable screen-edge pill)")
+        self.dock_chk.setChecked(self.cfg.show_mini_dock)
+        form.addRow("", self.dock_chk)
+
+        self.caption_chk = QCheckBox("Show Live Caption Bubble with Cancel button")
+        self.caption_chk.setChecked(self.cfg.show_captions)
+        form.addRow("", self.caption_chk)
+
+        self.remote_chk = QCheckBox("Enable Phone Remote Control (local Wi-Fi, token-protected)")
+        self.remote_chk.setChecked(self.cfg.remote_enabled)
+        form.addRow("", self.remote_chk)
+
+        rem_lbl = QLabel(self._remote_url if self._remote_url else "Save & Apply with remote enabled to generate LAN URL")
+        rem_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        rem_lbl.setStyleSheet("color: #749EFF; font-size: 11px;")
+        form.addRow("Phone URL:", rem_lbl)
+
+        self.tts_rate = QSpinBox()
+        self.tts_rate.setRange(-6, 6)
+        self.tts_rate.setValue(self.cfg.tts_rate)
+        form.addRow("Voice speed:", self.tts_rate)
+
+        self.talk_hk = QLineEdit(self.cfg.talk_hotkey)
+        form.addRow("Hold-to-talk hotkey:", self.talk_hk)
+
+        self.tog_hk = QLineEdit(self.cfg.toggle_popover_hotkey)
+        form.addRow("Show/hide popover:", self.tog_hk)
+
+        self.autostart_chk = QCheckBox("Start Zero automatically when I sign into Windows")
+        self.autostart_chk.setChecked(self.cfg.auto_start_windows)
+        form.addRow("", self.autostart_chk)
+
+        return w
+
+    # ---------------- Tab 3: Safety & Privacy ----------------
+    def _build_safety_tab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+
+        self.autonomous_chk = QCheckBox("Full Autonomous Mode (run actions immediately without asking permission)")
+        self.autonomous_chk.setChecked(self.cfg.autonomous_mode)
+        layout.addWidget(self.autonomous_chk)
+
+        self.allow_drive_chk = QCheckBox("Allow Drive mode (lets Freefall move your real mouse & keyboard)")
+        self.allow_drive_chk.setChecked(self.cfg.allow_drive_mode)
+        layout.addWidget(self.allow_drive_chk)
+
+        self.confirm_chk = QCheckBox("Ask before sending, deleting, paying, closing windows, or entering passwords")
+        self.confirm_chk.setChecked(self.cfg.confirmations)
+        layout.addWidget(self.confirm_chk)
+
+        self.pw_blackout_chk = QCheckBox("Black out password managers (1Password, Bitwarden, KeePassXC, Credential Manager)")
+        self.pw_blackout_chk.setChecked(self.cfg.blackout_password_managers)
+        layout.addWidget(self.pw_blackout_chk)
+
+        self.ghost_chk = QCheckBox("Show animated Ghost Click preview in Dry-run mode")
+        self.ghost_chk.setChecked(self.cfg.dry_run_ghost_preview)
+        layout.addWidget(self.ghost_chk)
+
+        self.companion_chk = QCheckBox("Show floating on-screen companion cursor & state badge")
+        self.companion_chk.setChecked(self.cfg.show_companion)
+        layout.addWidget(self.companion_chk)
+
+        self.assistive_chk = QCheckBox("Assistive pointer tolerance (ignores slight gamepad/drift movements)")
+        self.assistive_chk.setChecked(self.cfg.pointer_tolerance == "assistive")
+        layout.addWidget(self.assistive_chk)
+
+        self.native_cap_chk = QCheckBox("1:1 native screen capture (sharpest pointer precision, slightly more tokens)")
+        self.native_cap_chk.setChecked(self.cfg.native_frame_capture)
+        layout.addWidget(self.native_cap_chk)
+
+        cal_row = QHBoxLayout()
+        cal_row.addWidget(QLabel("Pointer calibration offset (px):"))
+        self.cal_x_spin = QSpinBox()
+        self.cal_x_spin.setRange(-80, 80)
+        self.cal_x_spin.setPrefix("X: ")
+        self.cal_x_spin.setValue(int(self.cfg.pointer_offset_x))
+        cal_row.addWidget(self.cal_x_spin)
+        self.cal_y_spin = QSpinBox()
+        self.cal_y_spin.setRange(-80, 80)
+        self.cal_y_spin.setPrefix("Y: ")
+        self.cal_y_spin.setValue(int(self.cfg.pointer_offset_y))
+        cal_row.addWidget(self.cal_y_spin)
+        test_cal_btn = QPushButton("Test Crosshair")
+        if self._on_test_calibration:
+            test_cal_btn.clicked.connect(lambda: self._on_test_calibration(self.cal_x_spin.value(), self.cal_y_spin.value()))
+        cal_row.addWidget(test_cal_btn)
+        cal_row.addStretch()
+        layout.addLayout(cal_row)
+
+        self.app_notes_chk = QCheckBox("Include per-app notes in planner prompt when targeting that app")
+        self.app_notes_chk.setChecked(self.cfg.app_notes_enabled)
+        layout.addWidget(self.app_notes_chk)
+
+        warn = QFrame()
+        warn.setObjectName("SubCard")
+        wl = QVBoxLayout(warn)
+        wl.setContentsMargins(12, 10, 12, 10)
+        wtxt = QLabel(
+            "Safety guarantees:\n"
+            "• Esc twice within 1 second immediately stops Freefall and releases held keys.\n"
+            "• Moving the mouse or pressing a key in Drive mode pauses the agent immediately.\n"
+            "• Note: Windows blocks non-admin hooks while an Administrator window has focus."
+        )
+        wtxt.setWordWrap(True)
+        wtxt.setStyleSheet("color: #98A1B3; font-size: 11.5px;")
+        wl.addWidget(wtxt)
+        layout.addWidget(warn)
+        layout.addStretch()
+        return w
+
+    # ---------------- Tab 4: Macros & Per-App Notes ----------------
+    def _build_macros_tab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        mlbl = QLabel("Quick Action Macros (shown as one-click pills in the popover — format: Name | Mode | Command)")
+        mlbl.setStyleSheet("font-weight: 600; font-size: 12px;")
+        layout.addWidget(mlbl)
+        self.macros_edit = QPlainTextEdit()
+        self.macros_edit.setFixedHeight(120)
+        lines = [f"{m.get('name','')} | {m.get('mode','dry-run')} | {m.get('text','')}" for m in self.cfg.macros]
+        self.macros_edit.setPlainText("\n".join(lines))
+        layout.addWidget(self.macros_edit)
+
+        nlbl = QLabel("Per-App Notes (format: AppName: instruction — sent only while targeting that app)")
+        nlbl.setStyleSheet("font-weight: 600; font-size: 12px;")
+        layout.addWidget(nlbl)
+        self.notes_edit = QPlainTextEdit()
+        notes = load_app_notes()
+        nlines = []
+        for app, items in notes.items():
+            for it in items:
+                nlines.append(f"{app}: {it}")
+        self.notes_edit.setPlainText("\n".join(nlines))
+        layout.addWidget(self.notes_edit, 1)
+        return w
+
+    # ---------------- Tab 5: History & Latency Dashboard ----------------
+    def _build_history_tab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(8)
+
+        hist = load_history(80)
+        saved = self.quota.total_instant_saved()
+        summary = QLabel(f"Recent actions: {len(hist)}  ·  Free instant commands saved today: {saved}")
+        summary.setStyleSheet("font-weight: 600; color: #34C77B;")
+        layout.addWidget(summary)
+
+        table = QTableWidget(len(hist), 5)
+        table.setHorizontalHeaderLabels(["Time", "Mode", "Action / Task", "Latency", "Status"])
+        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        for row, item in enumerate(hist):
+            ts = datetime.datetime.fromtimestamp(float(item.get("ts", 0))).strftime("%H:%M:%S")
+            table.setItem(row, 0, QTableWidgetItem(ts))
+            table.setItem(row, 1, QTableWidgetItem(str(item.get("mode", ""))))
+            table.setItem(row, 2, QTableWidgetItem(str(item.get("text", item.get("line", "")))))
+            lat = item.get("latency_ms")
+            table.setItem(row, 3, QTableWidgetItem(f"{lat:.0f} ms" if isinstance(lat, (int, float)) else "—"))
+            table.setItem(row, 4, QTableWidgetItem(str(item.get("status", ""))))
+        layout.addWidget(table, 1)
+        return w
+
+    # ---------------- Tab 6: Diagnostics & Self-Health (#10) ----------------
+    def _build_diagnostics_tab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        rows = self._diagnostics_fn() if self._diagnostics_fn else []
+        table = QTableWidget(len(rows), 3)
+        table.setHorizontalHeaderLabels(["Check", "Status", "Details"])
+        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        for i, r in enumerate(rows):
+            table.setItem(i, 0, QTableWidgetItem(str(r["name"])))
+            table.setItem(i, 1, QTableWidgetItem("OK" if r["ok"] else "Attention"))
+            table.setItem(i, 2, QTableWidgetItem(str(r["detail"])))
+        layout.addWidget(table, 1)
+
+        btn_row = QHBoxLayout()
+        if self._routines_list:
+            rlbl = QLabel(f"Saved routines ({len(self._routines_list)}): " + ", ".join(self._routines_list[:6]))
+            rlbl.setStyleSheet("color: #98A1B3; font-size: 11.5px;")
+            btn_row.addWidget(rlbl, 1)
+        else:
+            btn_row.addStretch()
+        repair_btn = QPushButton("Repair / Restart Brain")
+        repair_btn.setObjectName("PrimaryBtn")
+        if self._on_repair_brain:
+            repair_btn.clicked.connect(lambda: (self._on_repair_brain(), self.accept()))
+        btn_row.addWidget(repair_btn)
+        layout.addLayout(btn_row)
+        return w
+
+    # ---------------- Tab 7: About Igris & Creator Fingerprint ----------------
+    def _build_about_tab(self) -> QWidget:
+        from . import (
+            APP_NAME,
+            CREATOR_GITHUB,
+            CREATOR_GITHUB_URL,
+            CREATOR_NAME,
+            CREATOR_TAGLINE,
+            REPO_URL,
+            UPSTREAM_CREDIT,
+            WEBSITE_URL,
+            __version__,
+        )
+        from .theme import make_app_pixmap
+
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(14)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        icon_lbl = QLabel()
+        icon_lbl.setFixedSize(96, 96)
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_lbl.setPixmap(make_app_pixmap("idle", 96))
+        layout.addWidget(icon_lbl, 0, Qt.AlignmentFlag.AlignCenter)
+
+        title = QLabel(f"{APP_NAME}  v{__version__}")
+        title.setStyleSheet("font-size: 22px; font-weight: 800; color: #38BDF8; letter-spacing: 0.5px;")
+        layout.addWidget(title, 0, Qt.AlignmentFlag.AlignCenter)
+
+        tag = QLabel(CREATOR_TAGLINE)
+        tag.setStyleSheet("font-size: 13px; color: #F3F4F8; font-weight: 600;")
+        layout.addWidget(tag, 0, Qt.AlignmentFlag.AlignCenter)
+
+        gh_lbl = QLabel(
+            f'<a href="{CREATOR_GITHUB_URL}" style="color:#38BDF8; text-decoration:none; font-weight:600;">GitHub: @{CREATOR_GITHUB}</a>'
+            f'  &nbsp;·&nbsp;  <a href="{REPO_URL}" style="color:#818CF8; text-decoration:none;">Repository</a>'
+            f'  &nbsp;·&nbsp;  <a href="{WEBSITE_URL}" style="color:#34D399; text-decoration:none;">askzero.vercel.app</a>'
+        )
+        gh_lbl.setOpenExternalLinks(True)
+        gh_lbl.setTextFormat(Qt.TextFormat.RichText)
+        gh_lbl.setStyleSheet("font-size: 12.5px;")
+        layout.addWidget(gh_lbl, 0, Qt.AlignmentFlag.AlignCenter)
+
+        card = QFrame()
+        card.setObjectName("SubCard")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(18, 14, 18, 14)
+        cl.setSpacing(6)
+        desc = QLabel(
+            f"Built & customized by {CREATOR_NAME} (@{CREATOR_GITHUB}) for Windows 11.\n"
+            "• Autonomous voice + screen control ($0 free-tier smart guard)\n"
+            "• Hinglish & Indian English voice understanding\n"
+            "• Precision glowing Skydive-style cursor, Mini-Dock & Guide arrows\n"
+            "• Always-listening hands-free voice, routines, workspaces & remote\n\n"
+            f"{UPSTREAM_CREDIT}"
+        )
+        desc.setWordWrap(True)
+        desc.setStyleSheet("color: #969CB0; font-size: 12px;")
+        cl.addWidget(desc)
+        layout.addWidget(card)
+        layout.addStretch()
+        return w
+
+    def _save(self) -> None:
+        # Provider id from combo data or custom typed text
+        prov = self.provider_combo.currentData()
+        if not prov or self.provider_combo.currentText() not in [p["label"] for p in MODEL_PRESETS]:
+            prov = self.provider_combo.currentText().strip() or self.cfg.provider
+        fb = self.fallback_combo.currentData()
+        if fb is None:
+            fb = self.fallback_combo.currentText().strip()
+
+        new_cfg = AppConfig(**{k: getattr(self.cfg, k) for k in self.cfg.__dataclass_fields__})
+        new_cfg.strictly_free_mode = self.strict_free_chk.isChecked()
+        new_cfg.key_rotation_mode = str(self.rotation_combo.currentData() or "failover")
+        new_cfg.provider = str(prov)
+        new_cfg.fallback_provider = str(fb or "")
+        new_cfg.auto_fallback_on_429 = self.autofb_chk.isChecked()
+        new_cfg.decider = str(self.decider_combo.currentData() or "local")
+        new_cfg.frame_max_width = int(self.max_width_spin.value())
+        new_cfg.frame_fps = float(self.fps_spin.value())
+        new_cfg.theme = str(self.theme_combo.currentData() or "dark")
+
+        new_cfg.always_listening = self.always_chk.isChecked()
+        new_cfg.wake_word = self.wake_edit.text().strip().lower()
+        new_cfg.stt_backend = str(self.stt_combo.currentData() or "windows-local")
+        new_cfg.hinglish_mode = self.hinglish_chk.isChecked()
+        lang_val = self.lang_combo.currentData()
+        preset_labels = {
+            "Indian English / Hinglish (en-IN)",
+            "Hinglish Explicit (hinglish)",
+            "US English (en-US)",
+            "Hindi (hi-IN)",
+        }
+        if not lang_val or self.lang_combo.currentText() not in preset_labels:
+            lang_val = self.lang_combo.currentText().strip()
+        new_cfg.stt_language = str(lang_val or "en-IN")
+        new_cfg.speak_replies = self.speak_chk.isChecked()
+        new_cfg.use_neural_tts = self.neural_chk.isChecked()
+        new_cfg.neural_voice = str(self.voice_combo.currentData() or "en-US-AriaNeural")
+        new_cfg.show_mini_dock = self.dock_chk.isChecked()
+        new_cfg.show_captions = self.caption_chk.isChecked()
+        new_cfg.remote_enabled = self.remote_chk.isChecked()
+        new_cfg.tts_rate = int(self.tts_rate.value())
+        new_cfg.talk_hotkey = self.talk_hk.text().strip() or "Ctrl+Space"
+        new_cfg.toggle_popover_hotkey = self.tog_hk.text().strip() or "Ctrl+Shift+Space"
+        new_cfg.auto_start_windows = self.autostart_chk.isChecked()
+
+        new_cfg.autonomous_mode = self.autonomous_chk.isChecked()
+        new_cfg.allow_drive_mode = self.allow_drive_chk.isChecked()
+        if not new_cfg.allow_drive_mode and new_cfg.mode == "drive":
+            new_cfg.mode = "dry-run"
+        new_cfg.confirmations = False if new_cfg.autonomous_mode else self.confirm_chk.isChecked()
+        new_cfg.blackout_password_managers = self.pw_blackout_chk.isChecked()
+        new_cfg.dry_run_ghost_preview = self.ghost_chk.isChecked()
+        new_cfg.show_companion = self.companion_chk.isChecked()
+        new_cfg.pointer_tolerance = "assistive" if self.assistive_chk.isChecked() else "normal"
+        new_cfg.native_frame_capture = self.native_cap_chk.isChecked()
+        new_cfg.pointer_offset_x = int(self.cal_x_spin.value())
+        new_cfg.pointer_offset_y = int(self.cal_y_spin.value())
+        new_cfg.app_notes_enabled = self.app_notes_chk.isChecked()
+
+        # Parse macros
+        macros = []
+        for raw in self.macros_edit.toPlainText().splitlines():
+            parts = [p.strip() for p in raw.split("|")]
+            if len(parts) >= 3 and parts[0] and parts[2]:
+                macros.append({"name": parts[0][:22], "mode": parts[1] or "dry-run", "text": parts[2], "icon": "▶"})
+        if macros:
+            new_cfg.macros = macros[:6]
+
+        # Parse per-app notes
+        notes_map: dict[str, list[str]] = {}
+        for raw in self.notes_edit.toPlainText().splitlines():
+            if ":" in raw:
+                app, txt = raw.split(":", 1)
+                if app.strip() and txt.strip():
+                    notes_map.setdefault(app.strip(), []).append(txt.strip())
+        save_app_notes(notes_map)
+
+        ok, err = new_cfg.validate_strict_free()
+        if not ok:
+            QMessageBox.warning(self, "Strictly Free Mode", err)
+            return
+
+        need_restart = (
+            new_cfg.provider != self.cfg.provider
+            or new_cfg.decider != self.cfg.decider
+            or new_cfg.strictly_free_mode != self.cfg.strictly_free_mode
+            or new_cfg.stt_backend != self.cfg.stt_backend
+            or new_cfg.stt_language != self.cfg.stt_language
+            or new_cfg.allow_drive_mode != self.cfg.allow_drive_mode
+            or new_cfg.confirmations != self.cfg.confirmations
+            or new_cfg.autonomous_mode != self.cfg.autonomous_mode
+        )
+        new_cfg.onboarding_done = True
+        new_cfg.save()
+        self.on_save(new_cfg, need_restart)
+        self.accept()

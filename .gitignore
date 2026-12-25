@@ -1,0 +1,24 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+
+# Local logs & temp files
+stdout.txt
+stderr.txt
+*.log
+*.tmp
+
+# Secrets & user config (NEVER commit!)
+.env
+.env.*
+*.key
+*.pem
+config.json
+history.jsonl
+quota.json
+*.bak

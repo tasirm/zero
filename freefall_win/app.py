@@ -1,0 +1,1209 @@
+"""Main application controller for Freefall for Windows GUI."""
+
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
+
+from .assistant_tools import (
+    AliasStore,
+    NotesAndTimers,
+    UndoJournal,
+    WorkspaceStore,
+    find_latest_file,
+    organize_downloads,
+    snap_window,
+    split_two_apps,
+    system_health_summary,
+    top_memory_apps,
+    undo_organize_downloads,
+)
+from .brain_manager import BrainManager
+from .capture import ScreenCapturer
+from .clipboard_mgr import ClipboardManager
+from .command_exec import CommandExecutor
+from .config import AppConfig, append_history, split_provider
+from .confirm_pill import ConfirmPill
+from .credentials import has_key, key_pool, scrub_secret
+from .diagnostics import run_diagnostics
+from .gemini_live import GeminiLiveSession
+from .hinglish import is_hinglish_stop, normalize_hinglish_command
+from .local_stt_status import transcribe_wav_whisper_local, whisper_local_available
+from .memory_store import ConversationMemory
+from .mini_dock import CaptionBubble, MiniDock
+from .neural_tts import NeuralTTS
+from .overlay import CompanionOverlay
+from .popover import FreefallPopover
+from .power_guard import PowerGuard
+from .protocol_client import ProtocolClient
+from .quota import QuotaGuard
+from .remote_server import PhoneRemoteServer
+from .routines import RoutineStore
+from .settings_dialog import SettingsDialog
+from .smart_actions import pick_model_profile, try_smart_local_action
+from .theme import build_qss, make_app_icon
+from .uia_backend import UIABackend
+from .verifier import ActionTimeline, fast_screen_hash, screen_changed
+from .voice import AlwaysListener, MicRecorder, transcribe_wav_gemini, transcribe_wav_windows_local, warm_stt_connection
+from .win_platform import (
+    DriveInput,
+    SafetyHookThread,
+    find_target_windows,
+    focus_window,
+    frontmost_window,
+    launch_windows_app,
+    primary_screen_rect,
+    set_windows_autostart,
+)
+
+
+class Bridge(QObject):
+    """Thread-safe signal bridge into Qt main thread."""
+
+    brain_event = Signal(dict)
+    overlay_event = Signal(dict)
+    say_event = Signal(str)
+    transcript_ready = Signal(str, str)
+    escape_twice = Signal()
+    takeover = Signal()
+    toggle_popover = Signal()
+    talk_down = Signal()
+    talk_up = Signal()
+    mic_auto_stop = Signal()
+    always_utterance = Signal(bytes)
+    remote_task = Signal(str)
+    remote_stop = Signal()
+    live_text = Signal(str)
+    live_state = Signal(bool, str)
+    brain_started = Signal(bool, str)
+
+
+class FreefallController:
+    def __init__(self, qt_app: QApplication) -> None:
+        self.qt_app = qt_app
+        self.cfg = AppConfig.load()
+        self.quota = QuotaGuard()
+        self.brain = BrainManager()
+        self.capturer = ScreenCapturer()
+        self.uia = UIABackend()
+        self.drive = DriveInput()
+        self.mic = MicRecorder()
+        self.always_listener = AlwaysListener(
+            on_utterance=lambda wav: self.bridge.always_utterance.emit(wav),
+            silence_s=0.70,
+        )
+        warm_stt_connection()
+        self.tts = NeuralTTS(voice=self.cfg.neural_voice)
+        self.clipboard_mgr = ClipboardManager()
+        self.routines = RoutineStore()
+        self.notes_timers = NotesAndTimers()
+        self.workspaces = WorkspaceStore()
+        self.undo_journal = UndoJournal()
+        self.aliases = AliasStore()
+        self.memory = ConversationMemory()
+        self.power_guard = PowerGuard()
+        self.timeline = ActionTimeline()
+        self.gemini_live = GeminiLiveSession(
+            capturer=self.capturer,
+            on_text=lambda t: self.bridge.live_text.emit(t),
+            on_state=lambda on, msg: self.bridge.live_state.emit(on, msg),
+        )
+        self._task_busy = False
+        self._last_power_mode = "normal"
+        self.remote = PhoneRemoteServer(
+            on_task=lambda txt: self.bridge.remote_task.emit(txt),
+            on_stop=lambda: self.bridge.remote_stop.emit(),
+            port=self.cfg.remote_port,
+        )
+        self.bridge = Bridge()
+        self._stop_requested = False
+        self._active_provider = self.cfg.provider
+        self._last_task_text = ""
+        self._last_user_hwnd = 0
+        self._transcribing = False
+
+        # Apply theme
+        self.qt_app.setStyleSheet(build_qss(self.cfg.theme))
+        self.qt_app.setQuitOnLastWindowClosed(False)
+        self.qt_app.setWindowIcon(make_app_icon("idle"))
+
+        # Executor
+        self.executor = CommandExecutor(
+            uia=self.uia,
+            drive=self.drive,
+            on_overlay=lambda evt: self.bridge.overlay_event.emit(evt),
+            on_say=lambda txt: self.bridge.say_event.emit(txt),
+            is_stopped=lambda: self._stop_requested,
+        )
+        self.executor.pointer_offset_x = self.cfg.pointer_offset_x
+        self.executor.pointer_offset_y = self.cfg.pointer_offset_y
+
+        # Protocol client
+        self.client = ProtocolClient(
+            cfg_getter=lambda: self.cfg,
+            capturer=self.capturer,
+            uia=self.uia,
+            executor=self.executor,
+            handshake_fn=self.brain.make_handshake_fields,
+            on_event=lambda evt: self.bridge.brain_event.emit(evt),
+        )
+
+        # UI components (overlay stays HIDDEN when idle — zero click interference!)
+        self.overlay = CompanionOverlay()
+        self.overlay.show_companion = self.cfg.show_companion
+        self.overlay.pointer_offset_x = self.cfg.pointer_offset_x
+        self.overlay.pointer_offset_y = self.cfg.pointer_offset_y
+
+        self.confirm_pill = ConfirmPill(on_reply=self._on_confirm_reply)
+        self.caption_bubble = CaptionBubble(on_cancel=self.stop_all)
+        self.mini_dock = MiniDock(
+            on_open_popover=self.toggle_popover_visible,
+            on_toggle_mic=self.toggle_mic,
+            on_stop=self.stop_all,
+        )
+        if self.cfg.show_mini_dock:
+            self.mini_dock.show()
+
+        self.popover = FreefallPopover(
+            on_submit_task=self.submit_task,
+            on_stop=self.stop_all,
+            on_mode_change=self.set_mode,
+            on_target_change=self.set_target,
+            on_mic_toggle=self.toggle_mic,
+            on_always_listen_toggle=self.set_always_listening,
+            on_autonomous_toggle=self.set_autonomous_mode,
+            on_speed_change=self.set_speed_mode,
+            on_live_toggle=self.toggle_live_mode,
+            on_show_timeline=self.show_action_timeline,
+            on_open_settings=self.open_settings,
+            on_macro=self.run_macro,
+            on_quit=self.quit,
+        )
+        self.popover.apply_config(self.cfg)
+        self._refresh_quota_ui()
+
+        # System Tray
+        self.tray = QSystemTrayIcon(make_app_icon("idle"), self.qt_app)
+        self.tray.setToolTip("Zero by Tasir (@tasirm) — Desktop AI Agent · Click to open")
+        tray_menu = QMenu()
+        tray_menu.addAction("Open Zero", self.toggle_popover_visible)
+        tray_menu.addAction("Stop Task (Esc×2)", self.stop_all)
+        tray_menu.addSeparator()
+        tray_menu.addAction("Settings & API Keys...", lambda: self.open_settings(0))
+        tray_menu.addAction("About Zero...", lambda: self.open_settings(7))
+        tray_menu.addAction("Restart Brain", self.restart_brain_async)
+        tray_menu.addSeparator()
+        tray_menu.addAction("Quit Zero", self.quit)
+        self.tray.setContextMenu(tray_menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+
+        # Global Windows Hooks (Esc×2, takeover, push-to-talk, toggle popover)
+        self.hooks = SafetyHookThread(
+            on_escape_twice=lambda: self.bridge.escape_twice.emit(),
+            on_takeover=lambda: self.bridge.takeover.emit(),
+            on_toggle_popover=lambda: self.bridge.toggle_popover.emit(),
+            on_talk_down=lambda: self.bridge.talk_down.emit(),
+            on_talk_up=lambda: self.bridge.talk_up.emit(),
+            talk_hotkey=self.cfg.talk_hotkey,
+            toggle_hotkey=self.cfg.toggle_popover_hotkey,
+        )
+        self.hooks.assistive_pointer = self.cfg.pointer_tolerance == "assistive"
+        self.hooks.start()
+        self._wrap_drive_guard()
+
+        # Connect signals
+        self.bridge.brain_event.connect(self._handle_brain_event)
+        self.bridge.overlay_event.connect(self.overlay.handle_overlay_event)
+        self.bridge.say_event.connect(self._handle_say)
+        self.bridge.transcript_ready.connect(self._handle_transcript)
+        self.bridge.escape_twice.connect(self.stop_all)
+        self.bridge.takeover.connect(self._handle_takeover)
+        self.bridge.toggle_popover.connect(self.toggle_popover_visible)
+        self.bridge.talk_down.connect(self._start_mic)
+        self.bridge.talk_up.connect(self._stop_mic_and_transcribe)
+        self.bridge.mic_auto_stop.connect(self._stop_mic_and_transcribe)
+        self.bridge.always_utterance.connect(self._handle_always_utterance)
+        self.bridge.remote_task.connect(self.submit_task)
+        self.bridge.remote_stop.connect(self.stop_all)
+        self.bridge.live_text.connect(self._handle_live_text)
+        self.bridge.live_state.connect(self._handle_live_state)
+        self.bridge.brain_started.connect(self._on_brain_started)
+
+        # Periodic UI updater (audio ring + Private Mode border + quota timer)
+        self._ui_timer = QTimer(self.qt_app)
+        self._ui_timer.setInterval(120)
+        self._ui_timer.timeout.connect(self._periodic_tick)
+        self._ui_timer.start()
+
+        # Show popover immediately & start brain (+ Always Listening if enabled)
+        self.popover.show_near_tray()
+        if self.cfg.auto_start_brain:
+            self.restart_brain_async()
+        if self.cfg.always_listening:
+            self.set_always_listening(True)
+        if self.cfg.remote_enabled:
+            self.remote.start()
+
+    # ---------------- Lifecycle ----------------
+    def restart_brain_async(self, provider_override: str | None = None) -> None:
+        self.client.disconnect()
+        # Pick available free provider via QuotaGuard
+        chosen = provider_override or self.cfg.provider
+        if not provider_override and self.cfg.auto_fallback_on_429:
+            chosen, reason = self.quota.pick_available(self.cfg.provider, self.cfg.fallback_provider, has_key)
+            if reason:
+                self.popover.add_step(f"↻ {reason}", "#F5A623")
+        self._active_provider = chosen
+        self.popover.set_status("Starting brain...", "#5B8CFF", busy=False)
+        self.tray.setIcon(make_app_icon("thinking"))
+
+        def _worker():
+            ok, msg = self.brain.start(self.cfg, provider_override=chosen)
+            self.bridge.brain_started.emit(ok, msg)
+
+        threading.Thread(target=_worker, name="BrainStarter", daemon=True).start()
+
+    def _on_brain_started(self, ok: bool, msg: str) -> None:
+        if not ok:
+            self.popover.set_status("Brain failed", "#F05665", busy=False)
+            self.popover.add_step(f"✕ {msg}", "#F05665")
+            self.tray.setIcon(make_app_icon("error"))
+            return
+        self.popover.add_step(f"✓ {msg}", "#34C77B")
+        self.client.connect(self.brain.ws_url)
+
+    def quit(self) -> None:
+        self.gemini_live.stop()
+        self.notes_timers.cancel_all_timers()
+        self.remote.stop()
+        self.always_listener.stop()
+        self.tts.stop()
+        self.hooks.stop()
+        self.drive.release_all()
+        self.client.disconnect()
+        self.brain.stop()
+        self.overlay.close()
+        self.confirm_pill.close()
+        self.caption_bubble.close()
+        self.mini_dock.close()
+        self.popover.close()
+        self.tray.hide()
+        self.qt_app.quit()
+
+    # ---------------- User actions ----------------
+    def toggle_popover_visible(self) -> None:
+        if self.popover.isVisible():
+            self.popover.hide()
+        else:
+            self.popover.show_near_tray()
+
+    def _on_tray_activated(self, reason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.toggle_popover_visible()
+
+    def set_mode(self, mode: str) -> None:
+        if mode == "drive" and not self.cfg.allow_drive_mode:
+            ans = QMessageBox.question(
+                self.popover,
+                "Enable Drive Mode?",
+                "Drive mode lets Freefall move your real mouse and type on your keyboard.\n"
+                "Moving your mouse, pressing a key, or pressing Esc twice stops it instantly.\n\n"
+                "Allow Drive mode?",
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                self.popover.apply_config(self.cfg)
+                return
+            self.cfg.allow_drive_mode = True
+        self.cfg.mode = mode
+        self.cfg.save()
+        self.popover.apply_config(self.cfg)
+        self.overlay.set_mode_badge(mode)
+        self.popover.add_step(f"Mode → {mode}", "#5B8CFF")
+        if self.brain.is_running:
+            self.client.connect(self.brain.ws_url)
+
+    def set_target(self, scope: str, app_exe: str) -> None:
+        self.cfg.capture_scope = scope
+        self.cfg.target_app = app_exe
+        self.cfg.save()
+        self.popover.apply_config(self.cfg)
+        if app_exe:
+            self.popover.add_step(f"Private Mode → {app_exe}", "#34C77B")
+        else:
+            self.popover.add_step("Scope → Entire Screen", "#98A1B3")
+        if self.brain.is_running:
+            self.client.connect(self.brain.ws_url)
+
+    def run_macro(self, macro: dict) -> None:
+        mode = str(macro.get("mode", self.cfg.mode))
+        text = str(macro.get("text", "")).strip()
+        if not text:
+            return
+        if mode in ("dry-run", "background", "guide") and mode != self.cfg.mode:
+            self.set_mode(mode)
+        self.submit_task(text)
+
+    def set_always_listening(self, enabled: bool) -> None:
+        self.cfg.always_listening = bool(enabled)
+        self.cfg.save()
+        if enabled:
+            if self.cfg.stt_backend == "off":
+                self.popover.add_step("Pick a speech-to-text backend in Settings > Voice first.", "#F5A623")
+                self.cfg.always_listening = False
+                self.cfg.save()
+                self.popover.apply_config(self.cfg)
+                return
+            ok, err = self.always_listener.start()
+            if not ok:
+                self.popover.add_step(f"🎤 {err}", "#F05665")
+                self.cfg.always_listening = False
+                self.cfg.save()
+            else:
+                ww = f' (wake word: "{self.cfg.wake_word}")' if self.cfg.wake_word else " (say any command)"
+                self.popover.add_step(f"👂 Always Listening ON{ww}", "#34C77B")
+                self.overlay.set_state("listening", "Always listening")
+        else:
+            self.always_listener.stop()
+            self.popover.add_step("👂 Always Listening OFF", "#98A1B3")
+            self.overlay.set_state("idle")
+        self.popover.apply_config(self.cfg)
+
+    def set_speed_mode(self, speed: str) -> None:
+        profiles = {
+            "eco": (0.5, 960, 62),
+            "balanced": (1.5, 1280, 74),
+            "turbo": (3.5, 1600, 82),
+        }
+        fps, width, q = profiles.get(speed, profiles["balanced"])
+        self.cfg.speed_mode = speed if speed in profiles else "balanced"
+        self.cfg.frame_fps = fps
+        self.cfg.frame_max_width = width
+        self.cfg.jpeg_quality = q
+        self.cfg.save()
+        self.popover.add_step(f"⚡ Speed → {self.cfg.speed_mode.title()} ({fps} fps · {width}px)", "#E13C55")
+
+    def toggle_live_mode(self, enabled: bool) -> None:
+        if enabled:
+            ok, msg = self.gemini_live.start(rotation_mode=self.cfg.key_rotation_mode)
+            if not ok:
+                self.popover.add_step(f"⚠ {msg}", "#F5A623")
+                self.popover.live_btn.setChecked(False)
+                return
+            self.popover.add_step(f"🔴 {msg}", "#E13C55")
+        else:
+            self.gemini_live.stop()
+
+    def _handle_live_text(self, text: str) -> None:
+        self._handle_say(text)
+
+    def _handle_live_state(self, on: bool, msg: str) -> None:
+        self.popover.live_btn.blockSignals(True)
+        self.popover.live_btn.setChecked(on)
+        self.popover.live_btn.blockSignals(False)
+        self.popover.add_step(f"● Live: {msg}", "#34C77B" if on else "#969CB0")
+
+    def show_action_timeline(self) -> None:
+        steps = self.timeline.recent(6)
+        if not steps:
+            self.popover.add_step("No coordinate actions recorded yet.", "#969CB0")
+            return
+        self.overlay.show_guide_path(
+            [{"cx": s["cx"], "cy": s["cy"], "label": s["line"][:30]} for s in steps],
+            ttl_ms=9000,
+        )
+        self.popover.add_step(f"Showing last {len(steps)} action markers on screen", "#E13C55")
+
+    def set_autonomous_mode(self, enabled: bool) -> None:
+        self.cfg.autonomous_mode = bool(enabled)
+        self.cfg.confirmations = not bool(enabled)
+        self.cfg.save()
+        self.popover.apply_config(self.cfg)
+        msg = "⚡ Autonomous ON — acts instantly without asking" if enabled else "Safety confirmations ON"
+        self.popover.add_step(msg, "#5B8CFF" if enabled else "#F5A623")
+        if self.brain.is_running:
+            self.client.connect(self.brain.ws_url)
+
+    def _handle_always_utterance(self, wav_bytes: bytes) -> None:
+        if self._transcribing or not wav_bytes:
+            return
+        self._transcribing = True
+        self.overlay.set_state("thinking", "Hearing you...")
+
+        def _worker():
+            try:
+                if whisper_local_available():
+                    txt, err = transcribe_wav_whisper_local(wav_bytes, self.cfg.stt_language)
+                elif self.cfg.stt_backend == "gemini":
+                    txt, err = transcribe_wav_gemini(
+                        wav_bytes,
+                        self.cfg.stt_language,
+                        rotation_mode=self.cfg.key_rotation_mode,
+                        hinglish_mode=self.cfg.hinglish_mode,
+                    )
+                else:
+                    txt, err = transcribe_wav_windows_local(wav_bytes, self.cfg.stt_language)
+                self.bridge.transcript_ready.emit(txt, err)
+            finally:
+                self._transcribing = False
+
+        threading.Thread(target=_worker, name="FreefallAlwaysSTT", daemon=True).start()
+
+    def _focus_target_app_for_writing(self, app_query: str) -> bool:
+        """Focus or launch app_query with fast adaptive 30ms polling (zero blind sleeps)."""
+        matched = find_target_windows(app_query)
+        if matched:
+            target_hwnd = matched[0].hwnd
+            focus_window(target_hwnd)
+            self.executor.last_focused_hwnd = target_hwnd
+            for _ in range(10):
+                fg = frontmost_window()
+                if fg and fg.hwnd == target_hwnd:
+                    return True
+                time.sleep(0.03)
+            return True
+        ok, _info = launch_windows_app(app_query)
+        if not ok:
+            return False
+        deadline = time.monotonic() + 3.5
+        while time.monotonic() < deadline:
+            time.sleep(0.06)
+            matched = find_target_windows(app_query)
+            if matched:
+                focus_window(matched[0].hwnd)
+                self.executor.last_focused_hwnd = matched[0].hwnd
+                time.sleep(0.05)
+                return True
+        return True
+
+    def submit_task(self, text: str) -> None:
+        text = (text or "").strip()
+        if not text:
+            return
+        self._stop_requested = False
+        self._last_task_text = text
+
+        # 0) Hinglish / Indian English normalization (zero latency!)
+        if self.cfg.hinglish_mode:
+            norm = normalize_hinglish_command(text)
+            if norm and norm.lower() != text.lower():
+                self.popover.add_step(f'🌐 "{text}" → "{norm}"', "#818CF8")
+                text = norm
+        if is_hinglish_stop(text):
+            self.stop_all()
+            return
+
+        # 0) CUSTOM VOICE ALIASES (#24): e.g. "study mode", "focus mode", "work setup"
+        import re as _re
+        alias_cmds = self.aliases.match(text)
+        if alias_cmds:
+            self.popover.add_step(f'⚡ Alias "{text}" → {len(alias_cmds)} actions', "#34C77B")
+            for cmd_text in alias_cmds:
+                self.submit_task(cmd_text)
+            return
+
+        # 0.1) UNDO / ROLLBACK JOURNAL (#23)
+        low_txt = text.strip().lower().rstrip("?.!")
+        if low_txt in ("undo", "undo that", "undo last"):
+            did, msg = self.undo_journal.undo_last()
+            if did:
+                self.popover.add_step(f"↶ {msg}", "#34C77B")
+                if self.cfg.show_captions:
+                    self.caption_bubble.show_caption(msg, 2400, show_cancel=False)
+                return
+            if self._last_user_hwnd:
+                focus_window(self._last_user_hwnd)
+                time.sleep(0.08)
+            self.drive.press("ctrl+z")
+            self.popover.add_step("↶ Sent Ctrl+Z", "#34C77B")
+            return
+
+        # 0.2) NOTES, REMINDERS & TIMERS (#16)
+        m_timer = _re.match(r"^(?:set\s+(?:a\s+)?)?(?:timer|remind\s+me)\s+(?:in|for)\s+(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)(?:\s+(?:to|for)\s+(.+))?$", text.strip(), _re.I)
+        if m_timer:
+            val = float(m_timer.group(1))
+            unit = m_timer.group(2).lower()
+            secs = val * (3600 if unit.startswith("h") else (60 if unit.startswith("m") else 1))
+            label = (m_timer.group(3) or "Timer finished!").strip()
+            pretty = self.notes_timers.set_timer(secs, label, on_fire=lambda msg: self.bridge.say_event.emit(f"⏰ Reminder: {msg}"))
+            self.popover.add_step(f'⏰ Timer set for {pretty}: "{label}"', "#34C77B")
+            if self.cfg.show_captions:
+                self.caption_bubble.show_caption(f"Timer set: {pretty}", 2200, show_cancel=False)
+            return
+
+        m_note = _re.match(r"^(?:save|add|take)\s+(?:a\s+)?(?:quick\s+)?note[:\s]+(.+)$", text.strip(), _re.I)
+        if m_note:
+            self.notes_timers.add_note(m_note.group(1))
+            self.popover.add_step("📝 Saved note locally (0 API calls)", "#34C77B")
+            return
+
+        if low_txt in ("show notes", "list notes", "my notes", "read notes"):
+            notes = self.notes_timers.list_notes(5)
+            msg = "\n".join(f"• {n['text']}" for n in notes) if notes else "No saved notes yet."
+            self._handle_say(msg)
+            return
+
+        # 0.3) SMART FILE FINDER & DOWNLOADS ORGANIZER (#17)
+        if low_txt in ("organize downloads", "organize my downloads", "clean downloads"):
+            cnt, msg = organize_downloads()
+            if cnt > 0:
+                self.undo_journal.push("organize downloads", lambda: undo_organize_downloads()[1])
+            self.popover.add_step(f"📁 {msg}", "#34C77B")
+            return
+        if low_txt in ("undo organize", "undo organize downloads"):
+            _, msg = undo_organize_downloads()
+            self.popover.add_step(f"↶ {msg}", "#34C77B")
+            return
+        m_file = _re.match(r"^(?:find|open)\s+(?:my\s+)?(?:latest|last|newest|recent)\s+(pdf|image|png|jpg|video|mp4|doc|docx|zip|file)(?:\s+(.+))?$", low_txt)
+        if m_file:
+            ext = "" if m_file.group(1) == "file" else ("jpg" if m_file.group(1) == "image" else m_file.group(1))
+            found = find_latest_file(ext=ext, query=(m_file.group(2) or "").strip())
+            if found:
+                os.startfile(str(found))  # type: ignore[attr-defined]
+                self.memory.record(text, f"opened {found.name}", file_path=str(found))
+                self.popover.add_step(f"📄 Opened {found.name}", "#34C77B")
+            else:
+                self.popover.add_step("No matching recent file found.", "#F5A623")
+            return
+
+        # 0.4) WINDOW TILING & WORKSPACES (#19)
+        m_split = _re.match(r"^(?:split|tile)\s+(.+?)\s+left\s+(?:and\s+)?(.+?)\s+right$", low_txt)
+        if m_split:
+            ok, msg = split_two_apps(m_split.group(1).strip(), m_split.group(2).strip())
+            self.popover.add_step(f"🪟 {msg}", "#34C77B" if ok else "#F5A623")
+            return
+        m_snap = _re.match(r"^snap\s+(?:window\s+)?(left|right|top|bottom|center|maximize)$", low_txt)
+        if m_snap and self._last_user_hwnd:
+            snap_window(self._last_user_hwnd, m_snap.group(1))
+            self.popover.add_step(f"🪟 Snapped window {m_snap.group(1)}", "#34C77B")
+            return
+        m_wsave = _re.match(r"^save\s+(?:this\s+)?(?:layout|workspace)\s+(?:as\s+)?(.+)$", text.strip(), _re.I)
+        if m_wsave:
+            name, cnt = self.workspaces.save_current(m_wsave.group(1))
+            self.popover.add_step(f'🪟 Saved workspace "{name}" ({cnt} windows)', "#34C77B")
+            return
+        m_wrest = _re.match(r"^restore\s+(?:layout|workspace)\s+(.+)$", text.strip(), _re.I)
+        if m_wrest:
+            ok, msg = self.workspaces.restore(m_wrest.group(1))
+            self.popover.add_step(f"🪟 {msg}", "#34C77B" if ok else "#F5A623")
+            return
+
+        # 0.5) BATTERY, RAM & PERFORMANCE GUARD (#20)
+        if low_txt in ("battery status", "battery", "ram usage", "memory usage", "system status", "system health"):
+            self._handle_say(system_health_summary())
+            return
+        if low_txt in ("what's slowing down my laptop", "whats slowing down my laptop", "top apps", "heavy apps", "close heavy apps"):
+            self._handle_say(top_memory_apps(4))
+            return
+
+        # 0.6) MULTI-STEP ROUTINE RECORDER & REPLAY (#7)
+        m_rec = _re.match(r"^record\s+(?:routine|workflow|macro)\s+(.+)$", text.strip(), _re.I)
+        if m_rec:
+            rname = self.routines.start_recording(m_rec.group(1))
+            self.popover.add_step(f'⏺ Recording routine "{rname}" — say "stop recording" when done', "#F05665")
+            if self.cfg.show_captions:
+                self.caption_bubble.show_caption(f'Recording routine "{rname}"...', 3000, show_cancel=False)
+            return
+        if low_txt in ("stop recording", "finish recording", "save routine") and self.routines.is_recording:
+            rname, count = self.routines.stop_recording()
+            self.popover.add_step(f'✓ Saved routine "{rname}" ({count} steps)', "#34C77B")
+            if self.cfg.show_captions:
+                self.caption_bubble.show_caption(f'Saved routine "{rname}" ({count} steps)', 3000, show_cancel=False)
+            return
+        m_run = _re.match(r"^(?:run|play|replay)\s+(?:routine|workflow|macro)\s+(.+)$", text.strip(), _re.I)
+        if m_run:
+            rname = m_run.group(1).strip()
+            steps = self.routines.get(rname)
+            if steps:
+                self.popover.add_step(f'▶ Replaying routine "{rname}" ({len(steps)} steps)', "#34C77B")
+                for st in steps:
+                    self.submit_task(str(st.get("text", "")))
+                return
+            self.popover.add_step(f'No routine named "{rname}" found.', "#F5A623")
+            return
+        if self.routines.is_recording:
+            self.routines.record_step(text, self.cfg.mode)
+
+        # 0.5) Show live caption bubble (#2)
+        if self.cfg.show_captions:
+            self.caption_bubble.show_caption(f'Running: "{text}"', 2600, show_cancel=True)
+
+        # 1) SMART VISUAL GUIDE / PRECISION POINTER: "how to open <app>" / "where is <app>" / "point to <app>" / "<app> kahan hai"
+        #    Draws a direct glowing curved arrow + precision reticle straight to the real taskbar icon (0 API calls!)
+        guide_m = _re.search(r"(?:how\s+to\s+(?:open|launch|start|find)|where\s+is|show\s+me|point\s+(?:to|at|on)|locate)\s+(.+)", text.strip(), _re.I)
+        if guide_m:
+            app_query = guide_m.group(1).strip(" ?.!'\"")
+            if self._show_visual_app_guide(app_query):
+                self.popover.set_task_title(text)
+                self.popover.add_step(f"▶ {text}", "#F2F4F8")
+                self.quota.record_request(self._active_provider, instant=True)
+                self._refresh_quota_ui()
+                return
+            if self.cfg.mode != "guide":
+                # Also try UIA button/tab inside the active user window!
+                from .smart_actions import universal_uia_click
+
+                ok_u, lbl_u, rect_u = universal_uia_click(self.uia, app_query, target_hwnd=self._last_user_hwnd, focus_only=False, retries=1)
+                if ok_u and rect_u:
+                    cx = (rect_u[0] + rect_u[2]) // 2 + int(self.cfg.pointer_offset_x)
+                    cy = (rect_u[1] + rect_u[3]) // 2 + int(self.cfg.pointer_offset_y)
+                    _, _, sw, sh = primary_screen_rect()
+                    clean_lbl = lbl_u.split(":", 1)[-1]
+                    self.overlay.handle_overlay_event({"kind": "clear"})
+                    self.overlay.handle_overlay_event({"kind": "highlight", "rect": rect_u, "label": clean_lbl, "color": "#38BDF8", "ttl_ms": 8000})
+                    self.overlay.handle_overlay_event({"kind": "reticle", "x": cx, "y": cy, "label": clean_lbl, "color": "#38BDF8", "ttl_ms": 8000})
+                    self.overlay.handle_overlay_event({"kind": "arrow", "x1": sw // 2, "y1": sh // 2, "x2": cx, "y2": max(10, rect_u[1] - 4), "label": clean_lbl, "color": "#38BDF8", "ttl_ms": 8000})
+                    self.overlay.handle_overlay_event({"kind": "move_companion", "x": cx, "y": cy, "label": clean_lbl, "ghost": False})
+                    self.popover.add_step(f"🎯 Pointed to '{clean_lbl}' (exact UIA)", "#34C77B")
+                    self.quota.record_request(self._active_provider, instant=True)
+                    self._refresh_quota_ui()
+                    return
+
+        # 2) SMART LOCAL OPEN: "open microsoft edge" launches ANY installed Windows app directly!
+        open_m = _re.match(r"^(?:open|launch|start)\s+(.+)$", text.strip(), _re.I)
+        if open_m and not _re.match(r"^(https?://|mailto:)", open_m.group(1).strip(), _re.I):
+            app_query = open_m.group(1).strip(" ?.!'\"")
+            self.popover.set_task_title(text)
+            self.popover.add_step(f"▶ {text}", "#F2F4F8")
+            if self.cfg.mode == "dry-run":
+                if self._show_visual_app_guide(app_query):
+                    self.popover.add_step(f'Dry-run preview: would open "{app_query}"', "#5B8CFF")
+                    self.quota.record_request(self._active_provider, instant=True)
+                    self._refresh_quota_ui()
+                    return
+            elif self.cfg.mode in ("drive", "background"):
+                t0 = time.monotonic()
+                launched, info = launch_windows_app(app_query)
+                if launched:
+                    lat_ms = (time.monotonic() - t0) * 1000.0
+                    self.popover.add_step(f"✓ Opened {info}  ({lat_ms:.0f} ms · free instant)", "#34C77B")
+                    self.overlay.set_state("done", f"Opened {info}", ttl_s=2.2)
+                    self.quota.record_request(self._active_provider, instant=True)
+                    self._refresh_quota_ui()
+                    append_history({"mode": self.cfg.mode, "line": f'open "{info}"', "text": text, "latency_ms": lat_ms, "status": "ok"})
+                    if self.cfg.speak_replies:
+                        self.tts.speak(f"Opened {info}", rate=self.cfg.tts_rate)
+                    return
+
+        # 3) SMART "WRITE / TYPE <text> IN <app>": ALWAYS focuses the requested app (never Freefall!)
+        write_m = _re.match(r"^(?:write|type|put|paste)\s+(.+?)\s+(?:in|into|inside|on)\s+([a-zA-Z0-9 ._-]+)$", text.strip(), _re.I)
+        if write_m and self.cfg.mode in ("drive", "background"):
+            content = write_m.group(1).strip().strip('"').strip("'")
+            app_name = write_m.group(2).strip(" ?.!'\"")
+            self.popover.set_task_title(text)
+            self.popover.add_step(f"▶ {text}", "#F2F4F8")
+            if self.popover.isVisible():
+                self.popover.hide()
+            if self._focus_target_app_for_writing(app_name):
+                fg = frontmost_window()
+                if fg is None or fg.pid != os.getpid():
+                    self.drive.type_text(content, abort_fn=lambda: self._stop_requested)
+                    self.popover.add_step(f"✓ Wrote text in {app_name} (free instant)", "#34C77B")
+                    self.overlay.set_state("done", f"Wrote in {app_name}", ttl_s=2.0)
+                    self.quota.record_request(self._active_provider, instant=True)
+                    self._refresh_quota_ui()
+                    append_history({"mode": self.cfg.mode, "line": f'type [{len(content)} chars] in {app_name}', "text": f"write in {app_name}", "latency_ms": 0.0, "status": "ok"})
+                    return
+
+        # 3.5) ZERO-API SMART ACTIONS (#4 Universal UIA Clicker, #6 System/Context, #8 Clipboard AI, #12 App Power Modes, #13 Media/Volume/Search)
+        handled, summary = try_smart_local_action(
+            text=text,
+            mode=self.cfg.mode,
+            uia=self.uia,
+            drive=self.drive,
+            last_user_hwnd=self._last_user_hwnd,
+            clipboard_last_url=self.clipboard_mgr.last_url(),
+            clipboard_latest=self.clipboard_mgr.latest(),
+            on_say=lambda s: self.bridge.say_event.emit(s),
+            on_overlay=lambda evt: self.bridge.overlay_event.emit(evt),
+        )
+        if handled:
+            self.memory.record(text, summary)
+            self.popover.set_task_title(text)
+            self.popover.add_step(f"⚡ {summary}", "#34C77B")
+            self.overlay.set_state("done", summary[:36], ttl_s=1.8)
+            self.quota.record_request(self._active_provider, instant=True)
+            self._refresh_quota_ui()
+            append_history({"mode": self.cfg.mode, "line": summary, "text": text, "latency_ms": 0.0, "status": "ok"})
+            return
+
+        # Forward to Gemini Live if Live session is running!
+        if self.gemini_live.is_running and not text.lower().startswith(("stop", "cancel")):
+            self.gemini_live.send_text(text)
+            self.popover.add_step(f"🔴 Sent to Live: {text}", "#E13C55")
+            return
+
+        # Dual-Profile Model Routing tag (#3)
+        profile = pick_model_profile(text) if self.cfg.dual_routing else "fast"
+        if profile == "reasoning":
+            self.popover.add_step("🧠 Routing to reasoning profile", "#8B5CF6")
+
+        # Keep Freefall out of focus before Drive actions so it NEVER types into itself!
+        if self.cfg.mode == "drive" and self.popover.isVisible():
+            self.popover.hide()
+            if self._last_user_hwnd:
+                focus_window(self._last_user_hwnd)
+                time.sleep(0.04)
+
+        # Strictly Free Mode check before sending
+        ok, err = self.cfg.validate_strict_free()
+        if not ok:
+            self.popover.add_step(f"⛔ {err}", "#F05665")
+            return
+
+        vendor, _ = split_provider(self._active_provider)
+        if vendor != "fake" and not has_key(vendor):
+            self.popover.add_step(f"⚠ No API key for {vendor}. Open API Keys to add a free key!", "#F5A623")
+            self.open_settings(1)
+            return
+
+        if not self.client.connected:
+            self.popover.add_step("⚠ Connecting to brain first — please retry in a moment.", "#F5A623")
+            self.restart_brain_async()
+            return
+
+        self.popover.set_task_title(text)
+        self.popover.add_step(f"▶ {text}", "#F2F4F8")
+        self.overlay.set_state("thinking", "Thinking...")
+        self.hooks.detect_takeover = self.cfg.mode == "drive"
+
+        # Heuristic for free instant commands vs API request
+        low = text.lower()
+        is_instant = any(low.startswith(p) for p in ("scroll ", "next tab", "previous tab", "zoom ", "press ", "open ", "click", "again"))
+        self.quota.record_request(self._active_provider, instant=is_instant)
+        self._refresh_quota_ui()
+        self.client.send_task(text)
+
+    def stop_all(self) -> None:
+        self._stop_requested = True
+        self.tts.stop()
+        self.drive.release_all()
+        self.hooks.detect_takeover = False
+        self.confirm_pill.hide()
+        self.client.send_escape_stop()
+        self.overlay.set_state("paused", "Stopped (Esc×2)", ttl_s=2.0)
+        self.popover.set_status("Stopped", "#F5A623", busy=False)
+        self.popover.add_step("■ Stopped by user", "#F5A623")
+        self.tray.setIcon(make_app_icon("paused"))
+
+    def _handle_takeover(self) -> None:
+        if not self.hooks.detect_takeover:
+            return
+        self._stop_requested = True
+        self.drive.release_all()
+        self.hooks.detect_takeover = False
+        self.client.send_takeover()
+        self.overlay.set_state("paused", "You took over", ttl_s=2.2)
+        self.popover.set_status("Paused (you took over)", "#F5A623", busy=False)
+        self.popover.add_step("⏸ Paused — mouse/keyboard moved", "#F5A623")
+
+    # ---------------- Voice ----------------
+    def toggle_mic(self) -> None:
+        # Poll clipboard history safely (#8)
+        self.clipboard_mgr.poll_qt(self.qt_app.clipboard())
+        # Smart Battery / Idle Power Guard (#25)
+        pwr = self.power_guard.evaluate(self.cfg.frame_fps)
+        if pwr["mode"] != self._last_power_mode:
+            self._last_power_mode = pwr["mode"]
+            if pwr["mode"] == "low_battery":
+                self.popover.add_step(f"🔋 Low battery ({pwr['battery_pct']}%) — lowered capture rate to save power", "#F5A623")
+        # Sync floating mini-dock state (#14)
+        listening = self.mic.is_recording or self.always_listener.speaking_now
+        lvl = self.mic.level if self.mic.is_recording else self.always_listener.level
+        self.mini_dock.set_state(self.cfg.mode, listening=listening, level=lvl)
+        if self.mic.is_recording:
+            self._stop_mic_and_transcribe()
+        else:
+            self._start_mic()
+
+    def _show_visual_app_guide(self, app_query: str) -> bool:
+        """Scan real Windows taskbar via UIA and draw a direct curved arrow + contextual step badge."""
+        hit = self.uia.find_taskbar_app(app_query)
+        _, _, sw, sh = primary_screen_rect()
+        start_x = sw // 2
+        start_y = max(140, sh // 2 - 40)
+
+        if hit:
+            cx = hit["cx"] + int(self.cfg.pointer_offset_x)
+            cy = hit["cy"] + int(self.cfg.pointer_offset_y)
+            name = hit["name"].split(" - ")[0].strip()
+            msg = f'Click "{name}" right here on your taskbar to open it.'
+            self.overlay.handle_overlay_event({"kind": "clear"})
+            self.overlay.handle_overlay_event({"kind": "highlight", "rect": hit["rect"], "label": name, "color": "#38BDF8", "ttl_ms": 9500})
+            self.overlay.handle_overlay_event({"kind": "reticle", "x": cx, "y": cy, "color": "#38BDF8", "ttl_ms": 9500})
+            self.overlay.handle_overlay_event({"kind": "arrow", "x1": start_x, "y1": start_y, "x2": cx, "y2": hit["rect"][1] - 6, "label": f"Click {name}", "color": "#38BDF8", "ttl_ms": 9500})
+            self.overlay.handle_overlay_event({"kind": "step", "num": 1, "x": cx, "y": hit["rect"][1] - 34, "label": f"Open {name}", "color": "#34C77B", "ttl_ms": 9500})
+            self.overlay.handle_overlay_event({"kind": "move_companion", "x": cx, "y": cy, "label": f"Click {name}", "ghost": False})
+            self.overlay.handle_overlay_event({"kind": "answer", "label": msg, "ttl_ms": 9500})
+            self.popover.add_step(f"🧭 Direct guide → {name} on taskbar ({cx}, {cy})", "#34C77B")
+            if self.cfg.speak_replies:
+                self.tts.speak(msg, rate=self.cfg.tts_rate)
+            return True
+
+        # Not pinned on taskbar -> multi-step visual Guide path: 1) Start -> 2) Search bar (#5)!
+        start_btn = self.uia.find_taskbar_app("Start")
+        search_btn = self.uia.find_taskbar_app("Search")
+        if start_btn:
+            steps = [{"cx": start_btn["cx"], "cy": start_btn["cy"], "rect": start_btn["rect"], "label": "Click Start"}]
+            if search_btn:
+                steps.append({"cx": search_btn["cx"], "cy": search_btn["cy"], "rect": search_btn["rect"], "label": f'Type "{app_query}"'})
+            self.overlay.show_guide_path(steps, ttl_ms=11000)
+            msg = f'"{app_query}" isn\'t pinned on your taskbar.\n1. Click Start (or press Win key)\n2. Type "{app_query}" and press Enter.'
+            self.overlay.handle_overlay_event({"kind": "answer", "label": msg, "ttl_ms": 11000})
+            self.popover.add_step(f'🧭 Multi-step guide → Start → Search "{app_query}"', "#F5A623")
+            if self.cfg.speak_replies:
+                self._handle_say(f"Click Start and type {app_query}.")
+            return True
+        return False
+
+    def _start_mic(self) -> None:
+        if self.cfg.stt_backend == "off":
+            self.popover.add_step("Voice is turned off in Settings > Voice.", "#98A1B3")
+            return
+        self.tts.stop()
+        self.always_listener.set_muted(True)
+        ok, err = self.mic.start(auto_stop_cb=lambda: self.bridge.mic_auto_stop.emit(), silence_s=0.70, max_duration_s=15.0)
+        if not ok:
+            self.always_listener.set_muted(False)
+            self.popover.add_step(f"🎤 {err}", "#F05665")
+            return
+        self.popover.set_recording(True)
+        self.popover.set_status("Listening (auto-sends)...", "#34C77B", busy=False)
+        self.overlay.set_state("listening", "Listening... speak now")
+        self.tray.setIcon(make_app_icon("listening"))
+
+    def _stop_mic_and_transcribe(self) -> None:
+        if not self.mic.is_recording:
+            return
+        wav = self.mic.stop_wav()
+        self.popover.set_recording(False)
+        self.always_listener.set_muted(False)
+        if not wav:
+            self.overlay.set_state("idle")
+            return
+        self.overlay.set_state("thinking", "Transcribing...")
+
+        def _worker():
+            if self.cfg.stt_backend == "gemini":
+                txt, err = transcribe_wav_gemini(
+                    wav,
+                    self.cfg.stt_language,
+                    rotation_mode=self.cfg.key_rotation_mode,
+                    hinglish_mode=self.cfg.hinglish_mode,
+                )
+            else:
+                txt, err = transcribe_wav_windows_local(wav, self.cfg.stt_language)
+            self.bridge.transcript_ready.emit(txt, err)
+
+        threading.Thread(target=_worker, name="FreefallSTT", daemon=True).start()
+
+    def _handle_transcript(self, text: str, err: str) -> None:
+        if err:
+            self.popover.add_step(f"🎤 {err}", "#F05665")
+            self.overlay.set_state("error", "Speech error", ttl_s=2.0)
+            return
+        clean = text.strip()
+        if not clean:
+            self.overlay.set_state("listening" if self.cfg.always_listening else "idle")
+            return
+        # Optional wake-word check in Always-Listening mode
+        if self.cfg.always_listening and self.cfg.wake_word and not self.mic.is_recording:
+            ww = self.cfg.wake_word.lower()
+            if ww not in clean.lower():
+                self.overlay.set_state("listening", "Always listening")
+                return
+            import re as _re
+            clean = _re.sub(_re.escape(ww), "", clean, flags=_re.I).strip(" ,.!?")
+            if not clean:
+                return
+        # Mid-task Voice Barge-In & Redirect (Skydive feature #5)!
+        if self._task_busy:
+            self.tts.stop()
+            self.client.send_escape_stop()
+            self.popover.add_step(f'↻ Redirected → "{clean}"', "#E13C55")
+        self.popover.add_step(f'🎤 "{clean}"', "#34C77B")
+        if is_hinglish_stop(clean):
+            self.stop_all()
+            return
+        self.submit_task(clean)
+
+    def _handle_say(self, text: str) -> None:
+        clean = scrub_secret(text)
+        self.popover.add_step(f"💬 {clean}", "#749EFF")
+        self.overlay.handle_overlay_event({"kind": "answer", "label": clean, "ttl_ms": 9000})
+        if self.cfg.speak_replies:
+            self.always_listener.set_muted(True)
+            self.tts.voice = self.cfg.neural_voice
+            self.tts.speak(
+                clean,
+                use_neural=self.cfg.use_neural_tts,
+                rate=self.cfg.tts_rate,
+                on_done=lambda: self.always_listener.set_muted(False),
+            )
+
+    # ---------------- Confirmations ----------------
+    def _on_confirm_reply(self, confirm_id: str, approved: bool) -> None:
+        self.client.send_confirm_reply(confirm_id, approved)
+        self.popover.add_step("✓ Approved" if approved else "✕ Cancelled", "#34C77B" if approved else "#F5A623")
+
+    # ---------------- Brain Events ----------------
+    def _handle_brain_event(self, evt: dict[str, Any]) -> None:
+        etype = evt.get("type", "")
+        data = evt.get("data") or {}
+
+        if etype == "session.created":
+            prov = data.get("provider", self.cfg.provider)
+            self._active_provider = prov
+            self.popover.set_status(f"Ready · {self.cfg.mode}", "#34C77B", busy=False)
+            self.tray.setIcon(make_app_icon("idle"))
+            self.overlay.active_mode = self.cfg.mode
+            self.overlay.set_state("idle")
+            self._refresh_quota_ui()
+            return
+
+        if etype == "computer.label.updated":
+            lbl = str(data.get("label", "Listening"))
+            state_map = {
+                "Listening": ("idle", "#34C77B", False),
+                "Thinking": ("thinking", "#8E7CFF", True),
+                "Working": ("working", "#5B8CFF", True),
+                "Waiting for you": ("waiting", "#F5A623", True),
+                "Paused": ("paused", "#F5A623", False),
+            }
+            st, col, busy = state_map.get(lbl, ("idle", "#98A1B3", False))
+            self._task_busy = busy
+            if not busy:
+                self.hooks.detect_takeover = False
+            self.popover.set_status(lbl, col, busy=busy)
+            self.overlay.set_state(st, lbl if busy else "")
+            self.tray.setIcon(make_app_icon(st))
+            return
+
+        if etype == "confirm.request":
+            cid = str(data.get("confirm_id", ""))
+            summary = str(data.get("summary", "Confirm action?"))
+            if self.cfg.autonomous_mode:
+                # Full Autonomous Mode: execute immediately without blocking!
+                self.client.send_confirm_reply(cid, True)
+                self.popover.add_step(f"⚡ Auto-allowed: {summary[:48]}", "#5B8CFF")
+                self.overlay.set_state("working", f"⚡ {summary[:32]}", ttl_s=1.4)
+                return
+            self.confirm_pill.show_request(
+                cid,
+                summary,
+                int(data.get("countdown_s", self.cfg.confirm_timeout_s)),
+            )
+            return
+
+        if etype == "say":
+            self._handle_say(str(data.get("text", "")))
+            return
+
+        if etype == "ink.draw":
+            self.overlay.handle_overlay_event(evt.get("payload") or {})
+            return
+
+        if etype == "client.action_executed":
+            line = str(evt.get("line", ""))
+            ok = bool(evt.get("ok"))
+            lat = evt.get("latency_ms", 0.0)
+            icon = "✓" if ok else "✕"
+            col = "#34C77B" if ok else "#F05665"
+            self.popover.add_step(f"{icon} {line}  ({lat:.0f} ms)", col)
+            # Record action coordinates for interactive Action Timeline (#9)
+            tx = ty = None
+            import re as _re
+            m_xy = _re.search(r"^(?:click|double|move|scroll)\s+(\d+)\s+(\d+)", line, _re.I)
+            if m_xy:
+                tx, ty = int(m_xy.group(1)), int(m_xy.group(2))
+            self.timeline.add(line=line, mode=str(evt.get("mode", self.cfg.mode)), ok=ok, x=tx, y=ty)
+            append_history({
+                "mode": evt.get("mode", self.cfg.mode),
+                "line": line,
+                "text": self._last_task_text,
+                "latency_ms": lat,
+                "status": "ok" if ok else str(evt.get("error", "error")),
+            })
+            return
+
+        if etype == "task.updated":
+            state = str(data.get("state", ""))
+            if state == "done":
+                self.overlay.set_state("done", "Done", ttl_s=1.8)
+            return
+
+        if etype == "error":
+            msg = scrub_secret(str(data.get("message", "Unknown error")))
+            self.popover.add_step(f"⚠ {msg}", "#F05665")
+            self.overlay.set_state("error", msg[:40], ttl_s=2.5)
+            # Multi-Key Pool + Provider Auto-Fallback on 429!
+            if self.cfg.auto_fallback_on_429 and self.quota.is_rate_limit_error(msg):
+                active_vendor, _ = split_provider(self._active_provider)
+                active_kid = key_pool.active_key_id(active_vendor)
+                if active_kid:
+                    key_pool.record_rate_limit(active_vendor, active_kid, cooldown_s=90)
+                    if key_pool.healthy_count(active_vendor) > 0:
+                        self.popover.add_step(f"↻ 429 on {active_vendor} key — rotating to next key!", "#F5A623")
+                        self.restart_brain_async(provider_override=self._active_provider)
+                        self._refresh_quota_ui()
+                        return
+                self.quota.record_rate_limit(self._active_provider, msg)
+                fb = self.cfg.fallback_provider
+                if fb and fb != self._active_provider and has_key(split_provider(fb)[0]):
+                    self.popover.add_step(f"↻ Free limit hit — switching to {fb}...", "#F5A623")
+                    self.restart_brain_async(provider_override=fb)
+            self._refresh_quota_ui()
+            return
+
+        if etype == "client.disconnected":
+            reason = scrub_secret(str(evt.get("reason", "Disconnected")))
+            self.popover.set_status("Disconnected", "#98A1B3", busy=False)
+            self.popover.add_step(f"○ {reason[:80]}", "#98A1B3")
+            return
+
+    # ---------------- Settings ----------------
+    def _diagnostics_rows(self) -> list[dict]:
+        return run_diagnostics(
+            cfg=self.cfg,
+            quota=self.quota,
+            brain_running=self.brain.is_running,
+            ws_connected=self.client.connected,
+            mic_available=self.mic.available,
+            always_running=self.always_listener.is_running,
+            overlay_hwnd=int(self.overlay.winId()) if self.overlay.isVisible() else 0,
+            remote_url=self.remote.url,
+        )
+
+    def test_pointer_calibration(self, off_x: int = 0, off_y: int = 0) -> None:
+        """Draw a precision crosshair on the taskbar Start button (or screen center) for calibration."""
+        self.uia.invalidate_taskbar_cache()
+        hit = self.uia.find_taskbar_app("Start")
+        if hit:
+            cx, cy = hit["cx"] + int(off_x), hit["cy"] + int(off_y)
+            rect = hit["rect"]
+            label = f"Start ({cx}, {cy})"
+        else:
+            ox, oy, sw, sh = primary_screen_rect()
+            cx, cy = ox + sw // 2 + int(off_x), oy + sh // 2 + int(off_y)
+            rect = (cx - 24, cy - 24, cx + 24, cy + 24)
+            label = f"Center ({cx}, {cy})"
+        self.overlay.handle_overlay_event({"kind": "clear"})
+        self.overlay.handle_overlay_event({"kind": "highlight", "rect": rect, "label": label, "color": "#34D399", "ttl_ms": 5000})
+        self.overlay.handle_overlay_event({"kind": "reticle", "x": cx, "y": cy, "label": label, "color": "#38BDF8", "ttl_ms": 5000})
+        self.overlay.handle_overlay_event({"kind": "move_companion", "x": cx, "y": cy, "label": "", "ghost": False})
+
+    def open_settings(self, tab_index: int = 0) -> None:
+        dlg = SettingsDialog(
+            self.cfg,
+            self.quota,
+            self._apply_settings,
+            initial_tab=tab_index,
+            parent=self.popover,
+            diagnostics_fn=self._diagnostics_rows,
+            on_repair_brain=self.restart_brain_async,
+            remote_url=self.remote.url,
+            routines_list=self.routines.list_names(),
+            on_test_calibration=self.test_pointer_calibration,
+        )
+        dlg.exec()
+
+    def _apply_settings(self, new_cfg: AppConfig, need_restart: bool) -> None:
+        self.cfg = new_cfg
+        self.qt_app.setStyleSheet(build_qss(self.cfg.theme))
+        self.overlay.show_companion = self.cfg.show_companion
+        self.overlay.pointer_offset_x = self.cfg.pointer_offset_x
+        self.overlay.pointer_offset_y = self.cfg.pointer_offset_y
+        self.executor.pointer_offset_x = self.cfg.pointer_offset_x
+        self.executor.pointer_offset_y = self.cfg.pointer_offset_y
+        self.hooks.assistive_pointer = self.cfg.pointer_tolerance == "assistive"
+        self.hooks.talk_hotkey = self.cfg.talk_hotkey
+        self.hooks.toggle_popover_hotkey = self.cfg.toggle_popover_hotkey
+        self.popover.apply_config(self.cfg)
+        self._refresh_quota_ui()
+
+        # Update autostart entry
+        root_dir = Path(__file__).resolve().parent.parent
+        launch_bat = root_dir / "launch.bat"
+        set_windows_autostart(self.cfg.auto_start_windows, f'"{launch_bat}"')
+
+        if need_restart:
+            self.restart_brain_async()
+        if self.cfg.always_listening and not self.always_listener.is_running:
+            self.always_listener.start()
+        elif not self.cfg.always_listening and self.always_listener.is_running:
+            self.always_listener.stop()
+        if self.cfg.show_mini_dock:
+            self.mini_dock.show()
+        else:
+            self.mini_dock.hide()
+        if self.cfg.remote_enabled and not self.remote.is_running:
+            ok, url = self.remote.start()
+            if ok:
+                self.popover.add_step(f"📱 Phone remote: {url}", "#749EFF")
+        elif not self.cfg.remote_enabled and self.remote.is_running:
+            self.remote.stop()
+
+    # ---------------- Periodic tick ----------------
+    def _wrap_drive_guard(self) -> None:
+        orig_move = self.drive.move
+        def _guarded_move(x: int, y: int) -> None:
+            self.hooks.notify_synthetic_input(0.2)
+            orig_move(x, y)
+        self.drive.move = _guarded_move  # type: ignore[method-assign]
+
+    # ---------------- Periodic tick ----------------
+    def _periodic_tick(self) -> None:
+        # Remember last real (non-Freefall) foreground window so we NEVER type into ourselves!
+        fg = frontmost_window()
+        if fg is not None and fg.pid != os.getpid() and fg.hwnd:
+            self._last_user_hwnd = fg.hwnd
+            self.executor.last_user_hwnd = fg.hwnd
+        # Poll clipboard history safely (#8)
+        self.clipboard_mgr.poll_qt(self.qt_app.clipboard())
+        # Smart Battery / Idle Power Guard (#25)
+        pwr = self.power_guard.evaluate(self.cfg.frame_fps)
+        if pwr["mode"] != self._last_power_mode:
+            self._last_power_mode = pwr["mode"]
+            if pwr["mode"] == "low_battery":
+                self.popover.add_step(f"🔋 Low battery ({pwr['battery_pct']}%) — lowered capture rate to save power", "#F5A623")
+        # Sync floating mini-dock state (#14)
+        listening = self.mic.is_recording or self.always_listener.speaking_now
+        lvl = self.mic.level if self.mic.is_recording else self.always_listener.level
+        self.mini_dock.set_state(self.cfg.mode, listening=listening, level=lvl)
+        if self.mic.is_recording:
+            self.overlay.set_audio_level(self.mic.level)
+        elif self.always_listener.is_running:
+            self.overlay.set_audio_level(self.always_listener.level)
+        if self.cfg.capture_scope == "app" and self.cfg.target_app:
+            wins = find_target_windows(self.cfg.target_app)
+            self.overlay.set_private_rect(wins[0].rect if wins else None)
+        else:
+            self.overlay.set_private_rect(None)
+
+    def _refresh_quota_ui(self) -> None:
+        stat = self.quota.status(self._active_provider)
+        self.popover.update_quota(stat, self.quota.total_instant_saved())
+
+
+def run_app() -> int:
+    # Single-instance mutex on Windows
+    if sys.platform == "win32":
+        import ctypes
+
+        mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Global\\ZeroDesktopSingleInstance")
+        if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            return 0
+    qt_app = QApplication(sys.argv)
+    qt_app.setApplicationName("Zero")
+    _controller = FreefallController(qt_app)
+    return qt_app.exec()

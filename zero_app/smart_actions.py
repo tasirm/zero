@@ -593,7 +593,7 @@ def try_smart_local_action(
     is_browser = any(b in fg_exe for b in ("msedge", "chrome", "brave", "firefox"))
     is_vscode = "code.exe" in fg_exe
 
-    if low in ("new tab", "open new tab"):
+    if low in ("new tab", "open new tab", "open a new tab"):
         drive.press("ctrl+t")
         return True, "New tab"
     if low in ("close tab", "close this tab"):

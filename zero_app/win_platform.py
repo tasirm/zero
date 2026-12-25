@@ -414,6 +414,73 @@ def focus_window(hwnd: int) -> bool:
         return False
 
 
+def is_desktop_foreground() -> bool:
+    """Return True when Windows desktop shell (Progman/WorkerW) is the foreground window."""
+    if sys.platform != "win32" or user32 is None:
+        return False
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return True
+    cls_buf = ctypes.create_unicode_buffer(64)
+    user32.GetClassNameW(hwnd, cls_buf, 64)
+    return cls_buf.value in ("Progman", "WorkerW", "SysListView32")
+
+
+def minimize_all_windows(exclude_pid: int | None = None, wait_s: float = 0.45) -> bool:
+    """Minimize all visible windows cleanly (never toggles back open like Win+D)."""
+    if sys.platform != "win32" or user32 is None:
+        return False
+    minimized_any = False
+    try:
+        import pythoncom  # type: ignore
+        import win32com.client  # type: ignore
+
+        pythoncom.CoInitialize()
+        try:
+            shell = win32com.client.Dispatch("Shell.Application")
+            shell.MinimizeAll()
+            minimized_any = True
+        finally:
+            pythoncom.CoUninitialize()
+    except Exception:
+        minimized_any = False
+
+    if not minimized_any:
+        my_pid = os.getpid() if exclude_pid is None else exclude_pid
+        shell_classes = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "DV2ControlHost"}
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+        def _cb(hwnd, _lp):
+            nonlocal minimized_any
+            if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd) or _is_cloaked(hwnd):
+                return True
+            pid = wt.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value == my_pid:
+                return True
+            cls_buf = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(hwnd, cls_buf, 64)
+            if cls_buf.value in shell_classes:
+                return True
+            if user32.GetWindowTextLengthW(hwnd) <= 0:
+                return True
+            user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+            minimized_any = True
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+
+    # Give DWM minimize animation time to reveal desktop icons cleanly
+    if wait_s > 0:
+        deadline = time.monotonic() + wait_s
+        time.sleep(min(0.16, wait_s))
+        while time.monotonic() < deadline:
+            if is_desktop_foreground():
+                break
+            time.sleep(0.04)
+    return minimized_any
+
+
 def _send_input(item: INPUT) -> bool:
     sent = user32.SendInput(1, ctypes.byref(item), ctypes.sizeof(INPUT))
     return sent == 1
@@ -1076,6 +1143,9 @@ _GENERIC_APP_TOKENS = {
     "window", "app", "open", "launch", "start", "this", "that", "my", "the",
     "new", "pc", "computer", "item", "icon", "page", "tab", "button",
     "double", "click", "move", "show", "view", "system", "windows", "cleanup",
+    "desktop", "from", "screen", "home", "back", "all", "here", "now", "please",
+    "minimize", "minimise", "find", "locate", "check", "search", "current", "active",
+    "browser", "shortcut", "task", "action", "option", "setting",
 }
 
 
@@ -1108,9 +1178,11 @@ def resolve_windows_app(query: str) -> Optional[str]:
         return shortcuts[q]
     for name, path in shortcuts.items():
         if q == name or (len(q) >= 4 and (q in name or name in q) and q not in _GENERIC_APP_TOKENS):
-            # Guard against 'local disk d' matching 'disk cleanup'
+            # Guard against 'local disk d' matching 'disk cleanup' or 'zero from desktop' matching 'remote desktop connection'
             q_tokens = set(re.findall(r"[a-z0-9]+", q))
             n_tokens = set(re.findall(r"[a-z0-9]+", name))
+            if q_tokens & {"desktop", "tab"} and q != name:
+                continue
             if q_tokens & {"disk", "drive", "local", "volume"} and not (n_tokens & {"disk", "drive", "local"} and q_tokens <= n_tokens):
                 continue
             return path

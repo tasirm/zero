@@ -45,7 +45,7 @@ def parse_number_command(raw_text: str, active: bool = False) -> Optional[str | 
     """
     text = (raw_text or "").strip().lower().rstrip("?.!।")
     text = re.sub(r"^(?:please|zara|bhai)\s+", "", text)
-    if re.match(r"^show\s+(?:the\s+)?numbers$", text):
+    if re.match(r"^(?:scan\s+(?:this\s+|the\s+)?screen\s+(?:and\s+)?)?show\s+(?:me\s+)?(?:the\s+)?numbers$", text):
         return "show"
     if re.match(r"^hide\s+(?:the\s+)?numbers$", text):
         return "hide"

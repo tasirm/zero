@@ -255,11 +255,11 @@ public static class ZeroUIA {
     int capItems = maxItems > 0 ? maxItems : 96;
     int capMs = budgetMs > 0 ? budgetMs : 600;
 
-    var stack = new Stack<KeyValuePair<AutomationElement, int>>();
-    try { stack.Push(new KeyValuePair<AutomationElement, int>(root.GetUpdatedCache(cache), 0)); } catch { return outList; }
+    var queue = new Queue<KeyValuePair<AutomationElement, int>>();
+    try { queue.Enqueue(new KeyValuePair<AutomationElement, int>(root.GetUpdatedCache(cache), 0)); } catch { return outList; }
 
-    while (stack.Count > 0 && remaining > 0 && outList.Count < capItems && sw.ElapsedMilliseconds < capMs) {
-      var cur = stack.Pop();
+    while (queue.Count > 0 && remaining > 0 && outList.Count < capItems && sw.ElapsedMilliseconds < capMs) {
+      var cur = queue.Dequeue();
       if (cur.Value > 18) continue;
       AutomationElement child = null;
       try { child = walker.GetFirstChild(cur.Key, cache); } catch { continue; }
@@ -301,7 +301,7 @@ public static class ZeroUIA {
             }
             // Never descend inside Edit/ComboBox fields (keeps secrets/autocomplete private & faster)
             if (!IsField(info.ControlType)) {
-              stack.Push(new KeyValuePair<AutomationElement, int>(child, cur.Value + 1));
+              queue.Enqueue(new KeyValuePair<AutomationElement, int>(child, cur.Value + 1));
             }
           }
           child = walker.GetNextSibling(child, cache);
@@ -457,7 +457,7 @@ class FastUIAWorker:
         hwnd: int,
         max_nodes: int = 512,
         max_items: int = 96,
-        budget_ms: int = 320,
+        budget_ms: int = 450,
     ) -> Optional[list[dict[str, Any]]]:
         """Scan hwnd in ~25–80 ms (warm) with CacheRequest. Returns None on worker failure."""
         t0 = time.monotonic()
@@ -528,7 +528,7 @@ def scan_window_fast(
     hwnd: int,
     max_nodes: int = 512,
     max_items: int = 96,
-    budget_ms: int = 320,
+    budget_ms: int = 450,
 ) -> Optional[list[dict[str, Any]]]:
     return _FAST_UIA.scan(hwnd=hwnd, max_nodes=max_nodes, max_items=max_items, budget_ms=budget_ms)
 

@@ -283,8 +283,14 @@ class ZeroController:
         self._ui_timer.timeout.connect(self._periodic_tick)
         self._ui_timer.start()
 
-        # Show popover immediately & start brain (+ Always Listening if enabled)
+        # Show popover immediately & start brain (+ prewarm UIA daemon so command #1 isn't 3.8s!)
         self.popover.show_near_tray()
+        try:
+            from .uia_fast import prepare_fast_uia
+
+            prepare_fast_uia()
+        except Exception:
+            pass
         if self.cfg.auto_start_brain:
             self.restart_brain_async()
         if self.cfg.always_listening:
@@ -840,6 +846,42 @@ class ZeroController:
             self.popover.add_step("⇄ Alt+Tab", "#34C77B")
             return
 
+        # 0.897) DESKTOP-SCOPED ACTIONS ("open X from desktop", "find X on desktop", "minimize all and open X")
+        if intent and intent.kind == "desktop_action":
+            d_query = str(intent.args.get("query") or "").strip()
+            d_action = str(intent.args.get("action") or "open")
+            if self._execute_desktop_action(d_query, d_action, text):
+                return
+            if d_action == "find":
+                return
+            # Not matched in desktop icons or OCR -> fall through directly to Vision AI on the minimized desktop!
+            self.popover.add_step(f"👁 '{d_query}' not in desktop icon labels — checking minimized desktop visually...", "#38BDF8")
+
+        # 0.8975) DIRECT NEW TAB ("open a new tab", "open a new tab in chrome") — 0 API!
+        if intent and intent.kind == "new_tab" and self.cfg.mode in ("drive", "background"):
+            t0 = time.monotonic()
+            browser_q = str(intent.args.get("app") or "").strip()
+            if self.popover.isVisible():
+                self.popover.hide()
+                time.sleep(0.03)
+            if browser_q:
+                ok_b, info_b, _ = switch_or_launch_app(browser_q, verify_launch=False)
+                if ok_b:
+                    time.sleep(0.09)
+                    self.memory.record_app(info_b.split(" ")[0])
+            elif self._last_user_hwnd:
+                focus_window(self._last_user_hwnd)
+                time.sleep(0.04)
+            self.drive.press("ctrl+t")
+            lat_ms = (time.monotonic() - t0) * 1000.0
+            label = f"New tab in {browser_q}" if browser_q else "New tab"
+            self.popover.set_task_title(text)
+            self.popover.add_step(f"⚡ {label}  ({lat_ms:.0f} ms · 0 API)", "#34C77B")
+            self.quota.record_request(self._active_provider, instant=True)
+            self._refresh_quota_ui()
+            append_history({"mode": self.cfg.mode, "line": "press ctrl+t", "text": text, "latency_ms": lat_ms, "source": "local-tab", "status": "ok"})
+            return
+
         # 0.898) OFFLINE DESKTOP RAG (SQLite FTS5 notes & PDF search with citation cards!)
         if intent and intent.kind == "rag_index":
             raw_p = str(intent.args.get("path") or "").strip()
@@ -1175,6 +1217,99 @@ class ZeroController:
         self.overlay.handle_overlay_event({"kind": "reticle", "x": el.cx, "y": el.cy, "label": el.text[:28], "color": "#34D399", "ttl_ms": 1800})
         self.popover.add_step(f"⚡ Map {verb} #{el.id} [{el.source}] @ ({el.cx}, {el.cy}) · 0 API", "#34C77B")
         append_history({"mode": "drive", "line": f"{verb} {el.cx} {el.cy}", "text": f"map {verb} {el.text[:30]}", "sx": el.cx, "sy": el.cy, "source": el.source, "status": "ok"})
+
+    def _execute_desktop_action(self, query: str, action: str, raw_text: str) -> bool:
+        """Minimize all windows cleanly, scan desktop icons (+ OCR fallback), and highlight or open the target."""
+        from .screen_map import match_elements, ocr_frame_to_elements, score_text_match
+        from .win_platform import minimize_all_windows
+
+        t0 = time.monotonic()
+        clean_q = (query or "").strip().strip('"').strip("'").rstrip("?.!")
+        if not clean_q:
+            return False
+
+        self.popover.set_task_title(raw_text)
+        if self.popover.isVisible():
+            self.popover.hide()
+            time.sleep(0.03)
+        minimize_all_windows(exclude_pid=os.getpid(), wait_s=0.45)
+
+        icons = self.uia.scan_desktop_icons()
+        best_hit: Optional[dict[str, Any]] = None
+        best_score = 0
+        for item in icons:
+            nm = str(item.get("name") or "")
+            stem = os.path.splitext(nm)[0]
+            sc = max(score_text_match(nm, clean_q), score_text_match(stem, clean_q))
+            if sc > best_score and sc >= 55:
+                best_score = sc
+                best_hit = {**item, "source": "desktop-icon", "score": sc}
+
+        # Fallback: offline OCR on the cleanly revealed desktop
+        if best_hit is None:
+            frame = self.capturer.grab(
+                "screen", "", self.cfg.frame_max_width, self.cfg.jpeg_quality,
+                self.cfg.blackout_password_managers, force_send=True, blocked_apps=self.cfg.blocked_apps,
+            )
+            if frame is not None:
+                ocr_els = ocr_frame_to_elements(frame, include_words=True)
+                ocr_hits = match_elements(ocr_els, clean_q, min_score=55)
+                if ocr_hits:
+                    el = ocr_hits[0][1]
+                    best_hit = {
+                        "name": el.text[:60],
+                        "rect": el.rect,
+                        "cx": el.cx,
+                        "cy": el.cy,
+                        "source": "desktop-ocr",
+                        "score": int(ocr_hits[0][0]),
+                    }
+
+        if best_hit is None:
+            if action == "find":
+                self.popover.add_step(f"🔍 Minimized all windows — checked {len(icons)} desktop icons & OCR, '{clean_q}' not found.", "#F5A623")
+            return False
+
+        cx, cy = int(best_hit["cx"]), int(best_hit["cy"])
+        rect = tuple(int(v) for v in best_hit["rect"])
+        src = str(best_hit["source"])
+        fg_after = frontmost_window()
+        self._last_located = {
+            "name": best_hit["name"],
+            "rect": rect,
+            "cx": cx,
+            "cy": cy,
+            "hwnd": int(fg_after.hwnd) if fg_after else 0,
+            "source": src,
+            "ts": time.monotonic(),
+        }
+        lat_ms = (time.monotonic() - t0) * 1000.0
+
+        if action == "open" and self.cfg.mode == "drive":
+            self.drive.click(cx, cy, button="left", count=2)
+            self.overlay.handle_overlay_event({"kind": "reticle", "x": cx, "y": cy, "label": best_hit["name"], "color": "#34D399", "ttl_ms": 2200})
+            self.popover.add_step(f"⚡ Minimized apps & opened '{best_hit['name']}' from desktop @ ({cx},{cy}) · {src} ({lat_ms:.0f} ms · 0 API)", "#34C77B")
+            self.overlay.set_state("done", f"Opened {best_hit['name'][:26]}", ttl_s=2.0)
+            append_history({
+                "mode": self.cfg.mode,
+                "line": f"double {cx} {cy}",
+                "text": raw_text,
+                "latency_ms": round(lat_ms, 1),
+                "sx": cx,
+                "sy": cy,
+                "source": src,
+                "status": "ok",
+                "verified": True,
+            })
+            if self.cfg.speak_replies:
+                self.tts.speak(f"Opened {best_hit['name']} from desktop.", rate=self.cfg.tts_rate)
+        else:
+            self._draw_point_guide(best_hit["name"], rect, f"Desktop ({src})", "#38BDF8")
+            self.popover.add_step(f"🎯 Minimized apps & found '{best_hit['name']}' on desktop @ ({cx},{cy}) ({lat_ms:.0f} ms · 0 API)", "#34C77B")
+
+        self.quota.record_request(self._active_provider, instant=True)
+        self._refresh_quota_ui()
+        return True
 
     def _locate_single_pass(self, clean_q: str, target_hwnd: int) -> bool:
         from .screen_map import build_scene_map, match_elements, resolve_spatial_query

@@ -175,6 +175,35 @@ def parse_local_intent(raw_text: str) -> Optional[LocalIntent]:
     if low in ("switch back", "previous app", "go back to previous app", "pichla app", "wapas jao"):
         return LocalIntent("switch_back", {})
 
+    # Desktop-scoped commands: minimize all apps first, then find/open the asked item on desktop
+    _dt_verbs = r"(open|launch|start|run|find|locate|where\s+is|show\s+me|click|double[\s-]?click)"
+    m_dt = (
+        re.match(
+            rf"^(?:minimize|minimise)\s+all(?:\s+(?:apps?|windows?))?\s+(?:and\s+)?{_dt_verbs}\s+(.+?)(?:\s+(?:from|on)\s+(?:the\s+|my\s+)?desktop)?$",
+            low,
+        )
+        or re.match(
+            rf"^(?:go\s+to|show)\s+(?:the\s+|my\s+)?desktop\s+(?:and\s+)?{_dt_verbs}\s+(.+)$",
+            low,
+        )
+        or re.match(
+            rf"^{_dt_verbs}\s+(.+?)\s+(?:from|on)\s+(?:the\s+|my\s+)?desktop$",
+            low,
+        )
+    )
+    if m_dt:
+        verb_raw = m_dt.group(1).strip().lower()
+        target_q = re.sub(r"^(?:the|my|a|an)\s+", "", m_dt.group(2).strip()).strip(" ?.!'\"")
+        target_q = re.sub(r"\s+(?:icon|shortcut|app|file|folder)$", "", target_q, flags=re.I).strip()
+        if target_q:
+            action = "find" if verb_raw.startswith(("find", "locate", "where", "show")) else "open"
+            return LocalIntent("desktop_action", {"action": action, "query": target_q})
+
+    # Direct new tab intent (prevents "open a new tab in chrome" from matching open_m -> "Google Chrome")
+    m_tab = re.match(r"^(?:open\s+(?:a\s+)?)?new\s+tab(?:\s+(?:in|on)\s+([a-z0-9 ._-]+))?$", low)
+    if m_tab:
+        return LocalIntent("new_tab", {"app": (m_tab.group(1) or "").strip()})
+
     m_rag_idx = re.match(r"^index\s+(?:my\s+)?(?:folder|notes|docs|documents)(?:\s+(.+))?$", text, re.I)
     if m_rag_idx:
         return LocalIntent("rag_index", {"path": (m_rag_idx.group(1) or "").strip().strip('"')})

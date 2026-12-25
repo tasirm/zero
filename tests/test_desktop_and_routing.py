@@ -259,3 +259,47 @@ def test_bare_url_window_state_and_gemini_live_native_audio():
     payload = sess.build_setup_payload()
     assert payload["setup"]["generationConfig"]["responseModalities"] == ["AUDIO"]
     assert "outputAudioTranscription" in payload["setup"]
+
+
+def test_browser_targeted_urls_compound_tab_url_and_no_nodejs_cmd_false_match():
+    from zero_app.win_platform import open_url_in_browser, resolve_windows_app
+
+    for phrase, exp_url, exp_browser in [
+        ("facebook.com", "https://facebook.com", ""),
+        ("facebook.com in chrome", "https://facebook.com", "chrome"),
+        ("open facebook.com in chrome", "https://facebook.com", "chrome"),
+        ("Open a new tab and open facebook.com", "https://facebook.com", ""),
+        ("Open a new tab in Chrome and open facebook.com", "https://facebook.com", "chrome"),
+        ("open chrome and go to github.com", "https://github.com", "chrome"),
+    ]:
+        it = parse_local_intent(phrase)
+        assert it is not None and it.kind == "open_url", f"{phrase!r} -> {it}"
+        assert it.args["url"] == exp_url, f"{phrase!r}: {it.args}"
+        assert it.args["browser"] == exp_browser, f"{phrase!r}: {it.args}"
+
+    # "Open a new tab in Chrome" still stays new_tab
+    it_t = parse_local_intent("Open a new tab in Chrome.")
+    assert it_t is not None and it_t.kind == "new_tab" and it_t.args["app"] == "chrome"
+
+    # Never falsely match "Node.js command prompt" via "and" or "com" substrings!
+    fake_shortcuts = {
+        "node.js command prompt": r"C:\Windows\system32\cmd.exe",
+        "google chrome": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    }
+    with patch("zero_app.win_platform._start_menu_shortcuts", return_value=fake_shortcuts):
+        with patch("zero_app.win_platform._app_paths_exe", return_value=None):
+            with patch("shutil.which", return_value=None):
+                assert resolve_windows_app("a new tab and open facebook.com") is None
+                assert resolve_windows_app("facebook.com in chrome") is None
+                assert resolve_windows_app("open facebook.com in chrome") is None
+                assert resolve_windows_app("google chrome") == r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+
+    # open_url_in_browser launches explicit browser executable directly with URL
+    with patch("zero_app.win_platform._app_paths_exe", return_value=r"C:\Program Files\Google\Chrome\Application\chrome.exe"):
+        with patch("subprocess.Popen") as mock_popen:
+            ok, used = open_url_in_browser("facebook.com", "chrome")
+            assert ok is True and used == "chrome"
+            mock_popen.assert_called_once_with(
+                [r"C:\Program Files\Google\Chrome\Application\chrome.exe", "https://facebook.com"],
+                shell=False,
+            )

@@ -1183,7 +1183,35 @@ _GENERIC_APP_TOKENS = {
     "desktop", "from", "screen", "home", "back", "all", "here", "now", "please",
     "minimize", "minimise", "find", "locate", "check", "search", "current", "active",
     "browser", "shortcut", "task", "action", "option", "setting",
+    "and", "com", "org", "net", "for", "with", "into", "onto", "then", "also",
+    "some", "any", "one", "url", "site", "website", "link", "www", "http", "https",
 }
+
+
+def open_url_in_browser(url: str, browser: str = "") -> tuple[bool, str]:
+    """Open URL in the explicitly requested browser (or Windows default browser)."""
+    import shutil
+    import subprocess
+    import webbrowser
+
+    target_url = (url or "").strip()
+    if not target_url:
+        return False, "empty_url"
+    if not target_url.lower().startswith(("http://", "https://")):
+        target_url = f"https://{target_url}"
+
+    b_low = (browser or "").strip().lower()
+    if b_low:
+        alias = _APP_ALIASES.get(b_low, b_low)
+        exe_path = _app_paths_exe(alias) or shutil.which(alias)
+        if exe_path:
+            try:
+                subprocess.Popen([exe_path, target_url], shell=False)
+                return True, alias
+            except Exception:
+                pass
+    webbrowser.open_new_tab(target_url)
+    return True, "default"
 
 
 def resolve_windows_app(query: str) -> Optional[str]:
@@ -1193,6 +1221,12 @@ def resolve_windows_app(query: str) -> Optional[str]:
 
     q = (query or "").strip().strip('"').strip("'").rstrip(".").lower()
     if not q:
+        return None
+
+    # Never pass URLs or multi-clause commands into Start Menu fuzzy matching!
+    if re.search(r"https?://|\b[a-z0-9-]+\.(?:com|org|net|io|dev|ai|app|in|co|edu|gov|tv|me|gg)\b", q):
+        return None
+    if " and " in f" {q} " or "new tab" in q:
         return None
 
     # 0. Explicit drive letters / 'Local Disk D' / known user folders (prevents matching 'Disk Cleanup'!)
@@ -1231,12 +1265,13 @@ def resolve_windows_app(query: str) -> Optional[str]:
     if app_path:
         return app_path
 
-    # 4. Distinctive token match on Start Menu shortcuts (handles "microsft edge" typo -> matches "edge"!)
-    #    Skip generic tokens like 'disk', 'local', 'drive', 'file', 'folder' so 'Local Disk D' never hits 'Disk Cleanup'.
-    tokens = [t for t in q.replace("-", " ").split() if len(t) >= 3 and t not in _GENERIC_APP_TOKENS]
+    # 4. Distinctive WHOLE-WORD token match on Start Menu shortcuts (handles "microsft edge" typo -> matches "edge"!)
+    #    Whole-word boundaries prevent "com" or "and" from matching "Node.js command prompt".
+    tokens = [t for t in re.split(r"[\s\-_.]+", q) if len(t) >= 3 and t not in _GENERIC_APP_TOKENS]
     for tok in reversed(tokens):  # usually last word is distinctive: "edge", "chrome", "code"
+        tok_re = re.compile(rf"\b{re.escape(tok)}\b")
         for name, path in shortcuts.items():
-            if tok in name:
+            if tok_re.search(name):
                 return path
         if tok in _APP_ALIASES:
             a = _APP_ALIASES[tok]

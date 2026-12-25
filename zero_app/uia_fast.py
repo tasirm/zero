@@ -513,7 +513,7 @@ class FastUIAWorker:
                 "maxItems": int(max_items),
                 "budgetMs": int(budget_ms),
             },
-            timeout_s=max(2.0, budget_ms / 1000.0 + 1.5),
+            timeout_s=max(1.2, budget_ms / 1000.0 + 0.8),
         )
         self._last_ms = round((time.monotonic() - t0) * 1000.0, 1)
         if not resp or not resp.get("ok"):

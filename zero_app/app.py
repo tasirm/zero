@@ -907,19 +907,35 @@ class ZeroController:
             append_history({"mode": self.cfg.mode, "line": f"Opened {target_url}", "text": text, "latency_ms": lat_ms, "source": "local-url", "status": "ok"})
             return
 
-        # 0.8976) DIRECT BARE URL ("facebook.com", "github.com/tasirm/zero") — 0 API!
+        # 0.8976) DIRECT / BROWSER-TARGETED URL ("facebook.com", "facebook.com in chrome", "open a new tab and open facebook.com") — 0 API!
         if intent and intent.kind == "open_url" and self.cfg.mode in ("drive", "background"):
-            import webbrowser
+            from .win_platform import open_url_in_browser
 
             target_url = str(intent.args.get("url") or "").strip()
+            target_browser = str(intent.args.get("browser") or "").strip()
+            if not target_browser and self._last_user_hwnd:
+                try:
+                    import ctypes
+                    import ctypes.wintypes as wt
+
+                    from .win_platform import _exe_for_pid
+
+                    pid_b = wt.DWORD(0)
+                    ctypes.windll.user32.GetWindowThreadProcessId(int(self._last_user_hwnd), ctypes.byref(pid_b))
+                    exe_b = _exe_for_pid(pid_b.value).lower()
+                    if exe_b in ("chrome.exe", "msedge.exe", "brave.exe", "firefox.exe"):
+                        target_browser = exe_b.removesuffix(".exe")
+                except Exception:
+                    pass
             t0 = time.monotonic()
-            webbrowser.open_new_tab(target_url)
+            _ok_u, used_browser = open_url_in_browser(target_url, target_browser)
             lat_ms = (time.monotonic() - t0) * 1000.0
+            where = f" in {used_browser}" if used_browser and used_browser != "default" else ""
             self.popover.set_task_title(text)
-            self.popover.add_step(f"⚡ Opened {target_url}  ({lat_ms:.0f} ms · 0 API)", "#34C77B")
+            self.popover.add_step(f"⚡ Opened {target_url}{where}  ({lat_ms:.0f} ms · 0 API)", "#34C77B")
             self.quota.record_request(self._active_provider, instant=True)
             self._refresh_quota_ui()
-            append_history({"mode": self.cfg.mode, "line": f"Opened {target_url}", "text": text, "latency_ms": lat_ms, "source": "local-url", "status": "ok"})
+            append_history({"mode": self.cfg.mode, "line": f"Opened {target_url}{where}", "text": text, "latency_ms": lat_ms, "source": "local-url", "status": "ok"})
             return
 
         # 0.8976b) FAST LOCAL WINDOW MINIMIZE / MAXIMIZE / RESTORE — 0 API (<15 ms)!
@@ -1055,27 +1071,7 @@ class ZeroController:
                 return
             # Not found by local UIA/Desktop/Taskbar/OCR -> fall through cleanly to Vision AI!
 
-        # 2) SMART LOCAL URL / APP OPEN: "open github.com", "go to reddit.com", "open chrome and go to github.com" (0 API!)
-        m_url_nav = _re.match(
-            r"^(?:(?:open|switch\s+to)\s+(?:chrome|edge|brave|firefox)\s+and\s+)?(?:open|go\s+to|visit|navigate\s+to|launch)\s+(?:(?:https?://)?([a-zA-Z0-9\-]+(?:\.[a-zA-Z0-9\-]+)*\.(?:com|org|net|io|dev|ai|app|in|co|edu|gov|tv|me|gg)(?:/\S*)?))(?:\s+in\s+(?:a\s+)?new\s+tab)?$",
-            text.strip(),
-            _re.I,
-        )
-        if m_url_nav and self.cfg.mode in ("drive", "background"):
-            import webbrowser
-
-            raw_dom = m_url_nav.group(1).strip()
-            target_url = raw_dom if raw_dom.lower().startswith(("http://", "https://")) else f"https://{raw_dom}"
-            t0 = time.monotonic()
-            webbrowser.open_new_tab(target_url)
-            lat_ms = (time.monotonic() - t0) * 1000.0
-            self.popover.set_task_title(text)
-            self.popover.add_step(f"⚡ Opened {target_url}  ({lat_ms:.0f} ms · 0 API)", "#34C77B")
-            self.quota.record_request(self._active_provider, instant=True)
-            self._refresh_quota_ui()
-            append_history({"mode": self.cfg.mode, "line": f"Opened {target_url}", "text": text, "latency_ms": lat_ms, "source": "local-url", "status": "ok"})
-            return
-
+        # 2) SMART LOCAL APP OPEN (URLs & compound tab+URL already handled by intent.kind == "open_url"!)
         open_m = _re.match(r"^(?:open|launch|start)\s+(.+)$", text.strip(), _re.I)
         if open_m and not _re.match(r"^(https?://|mailto:)", open_m.group(1).strip(), _re.I):
             app_query = open_m.group(1).strip(" ?.!'\"")

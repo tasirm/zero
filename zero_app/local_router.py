@@ -199,14 +199,46 @@ def parse_local_intent(raw_text: str) -> Optional[LocalIntent]:
             action = "find" if verb_raw.startswith(("find", "locate", "where", "show")) else "open"
             return LocalIntent("desktop_action", {"action": action, "query": target_q})
 
-    # Direct new tab intent (prevents "open a new tab in chrome" from matching open_m -> "Google Chrome")
-    m_tab = re.match(r"^(?:open\s+(?:a\s+)?)?new\s+tab(?:\s+(?:in|on)\s+([a-z0-9 ._-]+))?$", low)
+    # Compound URL + browser / new-tab intents BEFORE standalone new_tab!
+    # Matches: "facebook.com", "facebook.com in chrome", "open facebook.com in chrome",
+    # "open a new tab and open facebook.com", "open a new tab in chrome and open facebook.com",
+    # "open chrome and go to facebook.com"
+    _br_pat = r"(google\s+chrome|chrome|microsoft\s+edge|ms\s+edge|edge|brave|firefox)"
+    _url_pat = r"(?:https?://)?([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|dev|ai|app|in|co|edu|gov|tv|me|gg|xyz|info|tech|cloud|site|online)(?:/\S*)?)"
+
+    m_url_full = (
+        re.match(
+            rf"^(?:open\s+(?:a\s+)?new\s+tab(?:\s+(?:in|on)\s+{_br_pat})?\s+and\s+(?:open|go\s+to|visit|navigate\s+to)\s+){_url_pat}(?:\s+(?:in|on)\s+{_br_pat})?$",
+            text.strip().rstrip("?.!"),
+            re.I,
+        )
+        or re.match(
+            rf"^(?:(?:open|switch\s+to)\s+{_br_pat}\s+and\s+)?(?:open|go\s+to|visit|navigate\s+to|launch)\s+{_url_pat}(?:\s+(?:in|on)\s+(?:a\s+new\s+tab\s+(?:in|on)\s+)?{_br_pat})?(?:\s+in\s+(?:a\s+)?new\s+tab)?$",
+            text.strip().rstrip("?.!"),
+            re.I,
+        )
+        or re.match(
+            rf"^{_url_pat}(?:\s+(?:in|on)\s+{_br_pat})?$",
+            text.strip().rstrip("?.!"),
+            re.I,
+        )
+    )
+    if m_url_full:
+        groups = [g.strip() if g else "" for g in m_url_full.groups()]
+        raw_dom = next((g for g in groups if "." in g), "")
+        browser = next((g.lower() for g in groups if g and "." not in g), "")
+        if raw_dom:
+            target_u = raw_dom if raw_dom.lower().startswith(("http://", "https://")) else f"https://{raw_dom}"
+            return LocalIntent("open_url", {"url": target_u, "browser": browser})
+
+    # Direct new tab intent (strict browser list so it NEVER eats "chrome and open facebook.com"!)
+    m_tab = re.match(rf"^(?:open\s+(?:a\s+)?)?new\s+tab(?:\s+(?:in|on)\s+{_br_pat})?$", low)
     if m_tab:
         return LocalIntent("new_tab", {"app": (m_tab.group(1) or "").strip()})
 
     # Direct domain search/visit (e.g. "search facebook.com", "search github.com for fastapi")
     m_sdom = re.match(
-        r"^search\s+(?:on\s+)?(?:https?://)?([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|dev|ai|app|in|co|edu|gov|tv|me|gg)(?:/\S*)?)(?:\s+for\s+(.+))?$",
+        rf"^search\s+(?:on\s+)?{_url_pat}(?:\s+for\s+(.+))?$",
         text.strip(),
         re.I,
     )
@@ -221,17 +253,6 @@ def parse_local_intent(raw_text: str) -> Optional[LocalIntent]:
         ct = m_close.group(1).strip()
         if ct and "tab" not in ct and not ct.startswith(("heavy ", "all ", "number ")):
             return LocalIntent("close_window", {"target": ct})
-
-    # Bare URL / domain input (e.g. "facebook.com", "github.com/tasirm/zero", "https://example.com")
-    m_bare = re.match(
-        r"^(?:https?://)?([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|dev|ai|app|in|co|edu|gov|tv|me|gg|xyz|info|tech|cloud|site|online)(?:/\S*)?)$",
-        text.strip(),
-        re.I,
-    )
-    if m_bare:
-        raw_u = text.strip()
-        target_u = raw_u if raw_u.lower().startswith(("http://", "https://")) else f"https://{raw_u}"
-        return LocalIntent("open_url", {"url": target_u})
 
     # Fast local window minimize / maximize / restore (supports "Can you minimize anti-gravity?", "maximize anti gravity")
     m_ws = re.match(

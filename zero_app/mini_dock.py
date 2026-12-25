@@ -134,7 +134,7 @@ class MiniDock(QWidget):
 
 
 class CaptionBubble(QWidget):
-    """Subtle floating live caption showing what Freefall just heard + instant Cancel."""
+    """Subtle floating live caption showing what Zero just heard + instant Cancel."""
 
     def __init__(self, on_cancel: Callable[[], None]) -> None:
         super().__init__(None)

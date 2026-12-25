@@ -1,4 +1,4 @@
-"""Transparent click-through 60fps overlay: animated Freefall companion cursor,
+"""Transparent click-through 60fps overlay: animated Zero companion cursor,
 Guide mode ink (box, highlight, circle, ellipse, arrow, line, step, label, card, answer),
 Private Mode target border, and Dry-Run Ghost Click preview."""
 

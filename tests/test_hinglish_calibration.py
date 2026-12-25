@@ -1,13 +1,13 @@
 """Tests for Hinglish/Indian English understanding and pointer calibration fixes."""
 
-from freefall_win.capture import CapturedFrame
-from freefall_win.hinglish import (
+from zero_app.capture import CapturedFrame
+from zero_app.hinglish import (
     brain_stt_language_code,
     is_hinglish_stop,
     normalize_hinglish_command,
     stt_prompt_for_language,
 )
-from freefall_win.uia_backend import UIABackend
+from zero_app.uia_backend import UIABackend
 
 
 def test_hinglish_command_normalization():

@@ -160,7 +160,7 @@ class PhoneRemoteServer:
 
         try:
             self._server = ThreadingHTTPServer(("0.0.0.0", self.port), Handler)
-            self._thread = threading.Thread(target=self._server.serve_forever, name="FreefallRemote", daemon=True)
+            self._thread = threading.Thread(target=self._server.serve_forever, name="ZeroRemote", daemon=True)
             self._thread.start()
             return True, self.url
         except Exception as exc:

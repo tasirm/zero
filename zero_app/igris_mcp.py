@@ -1,7 +1,7 @@
 """Igris built-in MCP Server (DeskDive feature #2): stdio JSON-RPC 2.0 server letting
 Claude Code, Cursor, Codex, or Antigravity inspect your screen and control Igris safely.
 
-Run with:  python -m freefall_win.igris_mcp
+Run with:  python -m zero_app.igris_mcp
 """
 
 from __future__ import annotations

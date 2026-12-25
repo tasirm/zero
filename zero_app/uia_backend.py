@@ -48,7 +48,7 @@ class UIABackend:
         frame_seq: int = 0,
         max_elements: int = 80,
     ) -> dict[str, Any]:
-        """Collect interactive UI elements from hwnd for Freefall's `ax.elements` protocol."""
+        """Collect interactive UI elements from hwnd for Zero's UI grounding table."""
         if auto is None or not hwnd:
             return {"table": "", "frame_seq": frame_seq, "frame": list(frame_size), "elements": []}
 

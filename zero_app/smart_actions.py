@@ -96,7 +96,7 @@ def take_screenshot_to_desktop() -> Path:
     desktop = Path(os.path.expanduser("~")) / "Desktop"
     desktop.mkdir(parents=True, exist_ok=True)
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    out = desktop / f"Freefall_Screenshot_{ts}.png"
+    out = desktop / f"Zero_Screenshot_{ts}.png"
     x, y, w, h = primary_screen_rect()
     with mss.mss() as sct:
         raw = sct.grab({"left": x, "top": y, "width": w, "height": h})

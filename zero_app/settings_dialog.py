@@ -426,7 +426,7 @@ class SettingsDialog(QDialog):
         self.autonomous_chk.setChecked(self.cfg.autonomous_mode)
         layout.addWidget(self.autonomous_chk)
 
-        self.allow_drive_chk = QCheckBox("Allow Drive mode (lets Freefall move your real mouse & keyboard)")
+        self.allow_drive_chk = QCheckBox("Allow Drive mode (lets Zero move your real mouse & keyboard)")
         self.allow_drive_chk.setChecked(self.cfg.allow_drive_mode)
         layout.addWidget(self.allow_drive_chk)
 
@@ -483,7 +483,7 @@ class SettingsDialog(QDialog):
         wl.setContentsMargins(12, 10, 12, 10)
         wtxt = QLabel(
             "Safety guarantees:\n"
-            "• Esc twice within 1 second immediately stops Freefall and releases held keys.\n"
+            "• Esc twice within 1 second immediately stops Zero and releases held keys.\n"
             "• Moving the mouse or pressing a key in Drive mode pauses the agent immediately.\n"
             "• Note: Windows blocks non-admin hooks while an Administrator window has focus."
         )

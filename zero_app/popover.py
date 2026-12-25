@@ -25,7 +25,7 @@ from .config import AppConfig, VENDOR_DISPLAY_NAMES, split_provider
 from .win_platform import list_visible_windows
 
 
-class FreefallPopover(QWidget):
+class ZeroPopover(QWidget):
     """Frameless floating tray popover anchored near the Windows taskbar."""
 
     def __init__(

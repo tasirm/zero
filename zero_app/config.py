@@ -9,11 +9,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-CONFIG_DIR = Path.home() / ".freefall-win"
+CONFIG_DIR = Path.home() / ".zero-ai"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 HISTORY_FILE = CONFIG_DIR / "history.jsonl"
 QUOTA_FILE = CONFIG_DIR / "quota.json"
-APP_NOTES_FILE = Path.home() / ".freefall" / "app-notes.json"
+APP_NOTES_FILE = CONFIG_DIR / "app-notes.json"
 
 # Curated model presets. "free": True means zero-cost tier exists.
 MODEL_PRESETS: list[dict[str, Any]] = [
@@ -311,10 +311,9 @@ class AppConfig:
         return self.decider
 
     def effective_stt_spec(self) -> str:
-        """What --stt flag to pass to the Freefall brain."""
+        """Select the active STT backend identifier."""
         if self.stt_backend == "gemini":
             return "gemini:gemini-3.5-flash-lite"
-        # Never let the brain pick OpenAI Whisper automatically!
         return "whisper-local"
 
     def save(self, path: Path = CONFIG_FILE) -> None:

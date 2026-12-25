@@ -112,4 +112,4 @@ class NeuralTTS:
                 if on_done:
                     on_done()
 
-        threading.Thread(target=_worker, name="FreefallNeuralTTS", daemon=True).start()
+        threading.Thread(target=_worker, name="ZeroNeuralTTS", daemon=True).start()

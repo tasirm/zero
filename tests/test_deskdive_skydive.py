@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from freefall_win.igris_mcp import handle_rpc
-from freefall_win.smart_actions import pick_model_profile
-from freefall_win.verifier import ActionTimeline, screen_changed, verify_action_with_retry
+from zero_app.igris_mcp import handle_rpc
+from zero_app.smart_actions import pick_model_profile
+from zero_app.verifier import ActionTimeline, screen_changed, verify_action_with_retry
 
 
 def test_mcp_server_initialize_and_tools():

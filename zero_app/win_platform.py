@@ -30,7 +30,7 @@ user32 = ctypes.windll.user32 if sys.platform == "win32" else None
 kernel32 = ctypes.windll.kernel32 if sys.platform == "win32" else None
 dwmapi = ctypes.windll.dwmapi if sys.platform == "win32" else None
 
-# Password manager process names to black out in screenshots (matches Freefall macOS/Windows safety)
+# Password manager process names to black out in screenshots for safety
 PASSWORD_MANAGER_EXES = frozenset({
     "1password.exe",
     "bitwarden.exe",
@@ -45,7 +45,7 @@ PASSWORD_MANAGER_EXES = frozenset({
     "roboform.exe",
 })
 
-# Virtual-key map matching Freefall command grammar
+# Virtual-key map for Zero command grammar
 VK_MAP: dict[str, int] = {
     "return": 0x0D, "enter": 0x0D,
     "tab": 0x09,
@@ -643,16 +643,16 @@ class SafetyHookThread:
         self._ignore_until = 0.0
 
     def notify_synthetic_input(self, duration_s: float = 0.12) -> None:
-        """Ignore cursor/key polling briefly right after Freefall injects input."""
+        """Ignore cursor/key polling briefly right after Zero injects input."""
         self._ignore_until = max(self._ignore_until, time.monotonic() + duration_s)
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop.clear()
-        self._thread = threading.Thread(target=self._hotkey_loop, name="FreefallHotkeys", daemon=True)
+        self._thread = threading.Thread(target=self._hotkey_loop, name="ZeroHotkeys", daemon=True)
         self._thread.start()
-        self._poll_thread = threading.Thread(target=self._poll_loop, name="FreefallSafetyPoll", daemon=True)
+        self._poll_thread = threading.Thread(target=self._poll_loop, name="ZeroSafetyPoll", daemon=True)
         self._poll_thread.start()
 
     def stop(self) -> None:
@@ -820,7 +820,7 @@ def get_display_affinity(hwnd: int) -> int:
 
 
 def set_windows_autostart(enabled: bool, target_cmd: str) -> bool:
-    """Toggle HKCU Run registry key so Freefall can launch cleanly at login."""
+    """Toggle HKCU Run registry key so Zero can launch cleanly at login."""
     if sys.platform != "win32":
         return False
     import winreg

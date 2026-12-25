@@ -6,7 +6,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-from freefall_win.assistant_tools import (
+from zero_app.assistant_tools import (
     AliasStore,
     NotesAndTimers,
     UndoJournal,
@@ -14,8 +14,8 @@ from freefall_win.assistant_tools import (
     ram_info,
     system_health_summary,
 )
-from freefall_win.memory_store import ConversationMemory
-from freefall_win.power_guard import PowerGuard
+from zero_app.memory_store import ConversationMemory
+from zero_app.power_guard import PowerGuard
 
 
 def test_notes_and_timer():

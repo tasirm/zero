@@ -1,4 +1,4 @@
-"""Executes Freefall brain `computer.commands` across Dry-Run, Background, Drive, and Guide modes."""
+"""Executes Zero engine commands across Dry-Run, Background, Drive, and Guide modes."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from .win_platform import (
     launch_windows_app,
 )
 
-# Simple parser for Freefall command lines
+# Simple parser for Zero command lines
 _EL_RE = re.compile(r"^#(\d+)$")
 
 
@@ -42,7 +42,7 @@ def parse_command_line(line: str) -> tuple[str, list[str]]:
 
 
 class CommandExecutor:
-    """Bridges Freefall brain commands to Windows backends + visual companion overlay."""
+    """Bridges Zero engine commands to Windows backends + visual companion overlay."""
 
     def __init__(
         self,
@@ -63,7 +63,7 @@ class CommandExecutor:
         self.pointer_offset_y = 0
 
     def _ensure_not_self_focused(self, mode: str) -> None:
-        """Never type, paste, or press keys into Freefall's own window!"""
+        """Never type, paste, or press keys into Zero's own window!"""
         if mode != "drive":
             return
         fg = frontmost_window()

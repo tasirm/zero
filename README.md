@@ -11,7 +11,7 @@
 
 Crafted by **Tasir** ([@tasirm](https://github.com/tasirm)) · Live site: **[https://askzero.vercel.app](https://askzero.vercel.app)**
 
-> *Powered by the open-source [Freefall](https://github.com/walidboulanouar/freefall) brain engine (MIT).*
+> *100% standalone native Python multi-provider engine — Gemini, NVIDIA Nemotron, OpenRouter, and Ollama.*
 
 ---
 
@@ -26,7 +26,7 @@ Crafted by **Tasir** ([@tasirm](https://github.com/tasirm)) · Live site: **[htt
 | **HUD Hidden From AI Capture** | **Yes** (`WDA_EXCLUDEFROMCAPTURE`) | Yes | Yes |
 | **Zero-API Windows Actions** | **Full suite** (UIA clicker, apps, media, tiling, files) | No | Minimal |
 | **Precision Pointer Calibration** | **0–1 px UIA accuracy**, live Test Crosshair, X/Y offset | Built-in | Standard |
-| **Built-in MCP Server** | **Yes** (`freefall_win.igris_mcp`) | No | Yes (`deskdive mcp`) |
+| **Built-in MCP Server** | **Yes** (`zero_app.igris_mcp`) | No | Yes (`deskdive mcp`) |
 | **Platforms** | Windows 11 / 10 | macOS & Windows | Linux, macOS, Windows |
 
 ---
@@ -41,7 +41,7 @@ Crafted by **Tasir** ([@tasirm](https://github.com/tasirm)) · Live site: **[htt
 - **Gemini Live Streaming** — Optional bidirectional WebSocket streaming session for ultra-low-latency screen reasoning.
 - **Hard Local Privacy & Safety** — `WDA_EXCLUDEFROMCAPTURE` hides Zero's HUD from screenshots, password managers (1Password, Bitwarden, KeePassXC, Dashlane, LastPass, Proton Pass, Credential Manager) are blacked out before leaving your PC, `Esc × 2` kill switch, focus guard (never types into itself), and mouse takeover detection.
 - **Phone Remote & Mini-Dock** — Park a translucent Mini-Dock at your screen edge or control Zero from your phone over token-protected Wi-Fi.
-- **MCP Server Included** — Connect Zero safely to Claude Code, Cursor, or Codex via stdio JSON-RPC (`python -m freefall_win.igris_mcp`).
+- **MCP Server Included** — Connect Zero safely to Claude Code, Cursor, or Codex via stdio JSON-RPC (`python -m zero_app.igris_mcp`).
 
 ---
 
@@ -63,8 +63,7 @@ python -m venv .venv
 ### Prerequisites
 - Windows 11 or Windows 10 (64-bit)
 - Python 3.11+
-- [Freefall v0.3.1](https://github.com/walidboulanouar/freefall) installed at `C:\Program Files\Freefall` for the bundled brain engine (MIT)
-- Optional free API keys:
+- Zero external binaries required — runs natively on Python with optional free API keys:
   - [Google AI Studio (Gemini Flash-Lite)](https://aistudio.google.com/apikey)
   - [NVIDIA Build (Nemotron NIM)](https://build.nvidia.com)
   - [OpenRouter Free](https://openrouter.ai/keys)
@@ -78,7 +77,7 @@ python -m venv .venv
   "mcpServers": {
     "zero": {
       "command": "C:\\path\\to\\zero\\.venv\\Scripts\\python.exe",
-      "args": ["-m", "freefall_win.igris_mcp"]
+      "args": ["-m", "zero_app.igris_mcp"]
     }
   }
 }
@@ -111,4 +110,4 @@ Yes. Enable Hinglish mode (`en-IN`, on by default) to use natural Hindi+English 
 ## Author & Credits
 - **Creator:** Tasir — GitHub [@tasirm](https://github.com/tasirm)
 - **Website:** [https://askzero.vercel.app](https://askzero.vercel.app)
-- **Upstream Engine:** Powered by the open-source [Freefall](https://github.com/walidboulanouar/freefall) brain engine (MIT License).
+- **Architecture:** 100% standalone native multi-provider AI engine (no external runtime required).

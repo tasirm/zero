@@ -189,7 +189,7 @@ python -m venv .venv
   "mcpServers": {
     "zero": {
       "command": "C:\\\\path\\\\to\\\\zero\\\\.venv\\\\Scripts\\\\python.exe",
-      "args": ["-m", "freefall_win.igris_mcp"]
+      "args": ["-m", "zero_app.igris_mcp"]
     }
   }
 }`,

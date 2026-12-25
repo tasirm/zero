@@ -5,9 +5,9 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
-from freefall_win.config import NVIDIA_NIM_BASE_URL, is_free_model_spec
-from freefall_win.credentials import brain_key_env
-from freefall_win.key_pool import KeyPool
+from zero_app.config import NVIDIA_NIM_BASE_URL, is_free_model_spec
+from zero_app.credentials import engine_key_env
+from zero_app.key_pool import KeyPool
 
 
 class _MemPool(KeyPool):

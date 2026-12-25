@@ -195,7 +195,7 @@ class AlwaysListener:
     """Continuous hands-free voice listener with 0.5s pre-buffer and VAD auto-send.
 
     Stays 100% local & zero-cost while quiet (no network call until real speech happens).
-    Automatically suppresses input while Freefall itself is speaking (TTS).
+    Automatically suppresses input while Zero itself is speaking (TTS).
     """
 
     def __init__(
@@ -533,4 +533,4 @@ class OfflineTTS:
                 if on_done:
                     on_done()
 
-        threading.Thread(target=_worker, name="FreefallTTS", daemon=True).start()
+        threading.Thread(target=_worker, name="ZeroTTS", daemon=True).start()

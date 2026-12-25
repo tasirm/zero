@@ -5,13 +5,13 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
-from freefall_win.clipboard_mgr import ClipboardManager
-from freefall_win.config import AppConfig
-from freefall_win.diagnostics import run_diagnostics
-from freefall_win.quota import QuotaGuard
-from freefall_win.remote_server import PhoneRemoteServer
-from freefall_win.routines import RoutineStore
-from freefall_win.smart_actions import take_screenshot_to_desktop
+from zero_app.clipboard_mgr import ClipboardManager
+from zero_app.config import AppConfig
+from zero_app.diagnostics import run_diagnostics
+from zero_app.quota import QuotaGuard
+from zero_app.remote_server import PhoneRemoteServer
+from zero_app.routines import RoutineStore
+from zero_app.smart_actions import take_screenshot_to_desktop
 
 
 def test_clipboard_manager_history_and_secret_filter():
@@ -62,6 +62,6 @@ def test_diagnostics_returns_all_health_rows():
     cfg = AppConfig()
     rows = run_diagnostics(cfg, QuotaGuard(), brain_running=True, ws_connected=True, mic_available=True, always_running=True)
     names = {r["name"] for r in rows}
-    assert "Freefall Brain Binary" in names
+    assert "Zero Native AI Engine" in names
     assert "Overlay Click-Through Safety" in names
     assert "Free-Tier Quota Today" in names

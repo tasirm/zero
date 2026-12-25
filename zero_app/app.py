@@ -1,4 +1,4 @@
-"""Main application controller for Freefall for Windows GUI."""
+"""Main application controller for Zero Desktop AI."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from .assistant_tools import (
     top_memory_apps,
     undo_organize_downloads,
 )
-from .brain_manager import BrainManager
+from .engine import ZeroEngine
 from .capture import ScreenCapturer
 from .clipboard_mgr import ClipboardManager
 from .command_exec import CommandExecutor
@@ -40,9 +40,8 @@ from .memory_store import ConversationMemory
 from .mini_dock import CaptionBubble, MiniDock
 from .neural_tts import NeuralTTS
 from .overlay import CompanionOverlay
-from .popover import FreefallPopover
+from .popover import ZeroPopover
 from .power_guard import PowerGuard
-from .protocol_client import ProtocolClient
 from .quota import QuotaGuard
 from .remote_server import PhoneRemoteServer
 from .routines import RoutineStore
@@ -85,12 +84,11 @@ class Bridge(QObject):
     brain_started = Signal(bool, str)
 
 
-class FreefallController:
+class ZeroController:
     def __init__(self, qt_app: QApplication) -> None:
         self.qt_app = qt_app
         self.cfg = AppConfig.load()
         self.quota = QuotaGuard()
-        self.brain = BrainManager()
         self.capturer = ScreenCapturer()
         self.uia = UIABackend()
         self.drive = DriveInput()
@@ -145,15 +143,15 @@ class FreefallController:
         self.executor.pointer_offset_x = self.cfg.pointer_offset_x
         self.executor.pointer_offset_y = self.cfg.pointer_offset_y
 
-        # Protocol client
-        self.client = ProtocolClient(
+        # Standalone native AI engine (direct Gemini / NVIDIA / OpenRouter / Ollama / Demo)
+        self.brain = ZeroEngine(
             cfg_getter=lambda: self.cfg,
             capturer=self.capturer,
             uia=self.uia,
             executor=self.executor,
-            handshake_fn=self.brain.make_handshake_fields,
             on_event=lambda evt: self.bridge.brain_event.emit(evt),
         )
+        self.client = self.brain
 
         # UI components (overlay stays HIDDEN when idle — zero click interference!)
         self.overlay = CompanionOverlay()
@@ -171,7 +169,7 @@ class FreefallController:
         if self.cfg.show_mini_dock:
             self.mini_dock.show()
 
-        self.popover = FreefallPopover(
+        self.popover = ZeroPopover(
             on_submit_task=self.submit_task,
             on_stop=self.stop_all,
             on_mode_change=self.set_mode,
@@ -254,7 +252,6 @@ class FreefallController:
 
     # ---------------- Lifecycle ----------------
     def restart_brain_async(self, provider_override: str | None = None) -> None:
-        self.client.disconnect()
         # Pick available free provider via QuotaGuard
         chosen = provider_override or self.cfg.provider
         if not provider_override and self.cfg.auto_fallback_on_429:
@@ -262,23 +259,22 @@ class FreefallController:
             if reason:
                 self.popover.add_step(f"↻ {reason}", "#F5A623")
         self._active_provider = chosen
-        self.popover.set_status("Starting brain...", "#5B8CFF", busy=False)
+        self.popover.set_status("Starting engine...", "#5B8CFF", busy=False)
         self.tray.setIcon(make_app_icon("thinking"))
 
         def _worker():
             ok, msg = self.brain.start(self.cfg, provider_override=chosen)
             self.bridge.brain_started.emit(ok, msg)
 
-        threading.Thread(target=_worker, name="BrainStarter", daemon=True).start()
+        threading.Thread(target=_worker, name="ZeroEngineStarter", daemon=True).start()
 
     def _on_brain_started(self, ok: bool, msg: str) -> None:
         if not ok:
-            self.popover.set_status("Brain failed", "#F05665", busy=False)
+            self.popover.set_status("Engine failed", "#F05665", busy=False)
             self.popover.add_step(f"✕ {msg}", "#F05665")
             self.tray.setIcon(make_app_icon("error"))
             return
         self.popover.add_step(f"✓ {msg}", "#34C77B")
-        self.client.connect(self.brain.ws_url)
 
     def quit(self) -> None:
         self.gemini_live.stop()
@@ -288,7 +284,6 @@ class FreefallController:
         self.tts.stop()
         self.hooks.stop()
         self.drive.release_all()
-        self.client.disconnect()
         self.brain.stop()
         self.overlay.close()
         self.confirm_pill.close()
@@ -317,7 +312,7 @@ class FreefallController:
             ans = QMessageBox.question(
                 self.popover,
                 "Enable Drive Mode?",
-                "Drive mode lets Freefall move your real mouse and type on your keyboard.\n"
+                "Drive mode lets Zero move your real mouse and type on your keyboard.\n"
                 "Moving your mouse, pressing a key, or pressing Esc twice stops it instantly.\n\n"
                 "Allow Drive mode?",
             )
@@ -330,8 +325,6 @@ class FreefallController:
         self.popover.apply_config(self.cfg)
         self.overlay.set_mode_badge(mode)
         self.popover.add_step(f"Mode → {mode}", "#5B8CFF")
-        if self.brain.is_running:
-            self.client.connect(self.brain.ws_url)
 
     def set_target(self, scope: str, app_exe: str) -> None:
         self.cfg.capture_scope = scope
@@ -342,8 +335,6 @@ class FreefallController:
             self.popover.add_step(f"Private Mode → {app_exe}", "#34C77B")
         else:
             self.popover.add_step("Scope → Entire Screen", "#98A1B3")
-        if self.brain.is_running:
-            self.client.connect(self.brain.ws_url)
 
     def run_macro(self, macro: dict) -> None:
         mode = str(macro.get("mode", self.cfg.mode))
@@ -431,8 +422,6 @@ class FreefallController:
         self.popover.apply_config(self.cfg)
         msg = "⚡ Autonomous ON — acts instantly without asking" if enabled else "Safety confirmations ON"
         self.popover.add_step(msg, "#5B8CFF" if enabled else "#F5A623")
-        if self.brain.is_running:
-            self.client.connect(self.brain.ws_url)
 
     def _handle_always_utterance(self, wav_bytes: bytes) -> None:
         if self._transcribing or not wav_bytes:
@@ -457,7 +446,7 @@ class FreefallController:
             finally:
                 self._transcribing = False
 
-        threading.Thread(target=_worker, name="FreefallAlwaysSTT", daemon=True).start()
+        threading.Thread(target=_worker, name="ZeroAlwaysSTT", daemon=True).start()
 
     def _focus_target_app_for_writing(self, app_query: str) -> bool:
         """Focus or launch app_query with fast adaptive 30ms polling (zero blind sleeps)."""
@@ -695,7 +684,7 @@ class FreefallController:
                         self.tts.speak(f"Opened {info}", rate=self.cfg.tts_rate)
                     return
 
-        # 3) SMART "WRITE / TYPE <text> IN <app>": ALWAYS focuses the requested app (never Freefall!)
+        # 3) SMART "WRITE / TYPE <text> IN <app>": ALWAYS focuses the requested app (never Zero!)
         write_m = _re.match(r"^(?:write|type|put|paste)\s+(.+?)\s+(?:in|into|inside|on)\s+([a-zA-Z0-9 ._-]+)$", text.strip(), _re.I)
         if write_m and self.cfg.mode in ("drive", "background"):
             content = write_m.group(1).strip().strip('"').strip("'")
@@ -748,7 +737,7 @@ class FreefallController:
         if profile == "reasoning":
             self.popover.add_step("🧠 Routing to reasoning profile", "#8B5CF6")
 
-        # Keep Freefall out of focus before Drive actions so it NEVER types into itself!
+        # Keep Zero out of focus before Drive actions so it NEVER types into itself!
         if self.cfg.mode == "drive" and self.popover.isVisible():
             self.popover.hide()
             if self._last_user_hwnd:
@@ -905,7 +894,7 @@ class FreefallController:
                 txt, err = transcribe_wav_windows_local(wav, self.cfg.stt_language)
             self.bridge.transcript_ready.emit(txt, err)
 
-        threading.Thread(target=_worker, name="FreefallSTT", daemon=True).start()
+        threading.Thread(target=_worker, name="ZeroSTT", daemon=True).start()
 
     def _handle_transcript(self, text: str, err: str) -> None:
         if err:
@@ -1163,7 +1152,7 @@ class FreefallController:
 
     # ---------------- Periodic tick ----------------
     def _periodic_tick(self) -> None:
-        # Remember last real (non-Freefall) foreground window so we NEVER type into ourselves!
+        # Remember last real (non-Zero) foreground window so we NEVER type into ourselves!
         fg = frontmost_window()
         if fg is not None and fg.pid != os.getpid() and fg.hwnd:
             self._last_user_hwnd = fg.hwnd
@@ -1205,5 +1194,5 @@ def run_app() -> int:
             return 0
     qt_app = QApplication(sys.argv)
     qt_app.setApplicationName("Zero")
-    _controller = FreefallController(qt_app)
+    _controller = ZeroController(qt_app)
     return qt_app.exec()

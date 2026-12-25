@@ -111,7 +111,7 @@ def stt_prompt_for_language(language: str, hinglish_mode: bool = True) -> str:
 
 
 def brain_stt_language_code(language: str) -> str:
-    """Map UI language codes (including 'hinglish') to codes accepted by Freefall brain."""
+    """Map UI language codes (including 'hinglish') to standard STT language codes."""
     low = (language or "en-US").strip().lower()
     if low in ("hinglish", "hi-en", "en-in", "en_in"):
         return "en"

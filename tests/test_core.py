@@ -1,4 +1,4 @@
-"""Offline unit tests for Freefall for Windows GUI core logic."""
+"""Offline unit tests for Zero Desktop AI core logic."""
 
 from __future__ import annotations
 
@@ -8,11 +8,11 @@ from pathlib import Path
 
 from PIL import Image
 
-from freefall_win.brain_manager import OWNER_APP_ROLE, OWNER_BRAIN_ROLE, owner_proof
-from freefall_win.command_exec import parse_command_line
-from freefall_win.config import AppConfig, is_free_model_spec
-from freefall_win.quota import QuotaGuard
-from freefall_win.win_platform import blackout_rects, parse_hotkey
+from zero_app.command_exec import parse_command_line
+from zero_app.config import AppConfig, is_free_model_spec
+from zero_app.engine import parse_agent_reply
+from zero_app.quota import QuotaGuard
+from zero_app.win_platform import blackout_rects, parse_hotkey
 
 
 def test_strict_free_mode_blocks_paid_models():
@@ -63,13 +63,15 @@ def test_quota_guard_fallback_on_429():
         assert QuotaGuard.is_rate_limit_error("HTTP 429 Too Many Requests")
 
 
-def test_owner_hmac_proof_roles_differ():
-    tok = "a" * 64
-    nonce = "b" * 48
-    p_app = owner_proof(tok, OWNER_APP_ROLE, nonce)
-    p_brain = owner_proof(tok, OWNER_BRAIN_ROLE, nonce)
-    assert len(p_app) == 64 and len(p_brain) == 64
-    assert p_app != p_brain
+def test_parse_agent_reply_variants():
+    parsed = parse_agent_reply('```json\n{"say": "Done", "commands": ["scroll 10 20 0 -5"], "done": true}\n```')
+    assert parsed["say"] == "Done"
+    assert parsed["commands"] == ["scroll 10 20 0 -5"]
+    assert parsed["done"] is True
+
+    fallback = parse_agent_reply("Just a plain answer")
+    assert fallback["commands"] == []
+    assert "plain answer" in fallback["say"]
 
 
 def test_blackout_rects_zeroes_sensitive_area():
@@ -89,8 +91,8 @@ def test_command_parser_and_hotkey():
 
 
 def test_windows_app_resolver_and_taskbar():
-    from freefall_win.win_platform import resolve_windows_app
-    from freefall_win.uia_backend import UIABackend
+    from zero_app.win_platform import resolve_windows_app
+    from zero_app.uia_backend import UIABackend
 
     edge = resolve_windows_app("microsoft edge")
     edge_typo = resolve_windows_app("microsft edge")

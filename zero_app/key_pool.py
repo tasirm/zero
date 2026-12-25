@@ -1,7 +1,7 @@
 """Encrypted Multi-Key Pool for Gemini, OpenRouter, and NVIDIA Nemotron (NIM).
 
 - Secrets are stored ONLY in Windows Credential Manager (or DPAPI encrypted fallback).
-- Non-secret metadata (id, label, usage today, cooldown, status) lives in ~/.freefall-win/key_pool.json.
+- Non-secret metadata (id, label, usage today, cooldown, status) lives in ~/.zero-ai/key_pool.json.
 - Supports both Failover and Round-Robin rotation across healthy keys.
 """
 

@@ -1,12 +1,10 @@
-"""Self-health diagnostics engine (#10) for Freefall for Windows."""
+"""Self-health diagnostics engine for Zero Desktop AI."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from .brain_manager import find_brain_cmd, find_brain_python
 from .config import AppConfig
-from .credentials import has_key
 from .quota import QuotaGuard
 from .win_platform import is_window_click_through, list_visible_windows
 
@@ -24,17 +22,15 @@ def run_diagnostics(
     """Return structured health check rows: {name, ok, detail}."""
     rows: list[dict[str, Any]] = []
 
-    py = find_brain_python(cfg)
-    cmd = find_brain_cmd(cfg)
     rows.append({
-        "name": "Freefall Brain Binary",
-        "ok": bool(py or cmd),
-        "detail": str(py or cmd or "Not found in C:\\Program Files\\Freefall"),
+        "name": "Zero Native AI Engine",
+        "ok": True,
+        "detail": f"Standalone mode ({cfg.provider})",
     })
     rows.append({
-        "name": "Brain Process & WebSocket",
+        "name": "Engine Status",
         "ok": brain_running and ws_connected,
-        "detail": "Connected & authenticated (HMAC)" if (brain_running and ws_connected) else ("Running (reconnecting...)" if brain_running else "Stopped"),
+        "detail": "Ready (direct multi-provider REST)" if (brain_running and ws_connected) else "Stopped",
     })
     from .credentials import _ensure_migrated, key_pool
     _ensure_migrated()
@@ -88,7 +84,7 @@ def run_diagnostics(
     rows.append({
         "name": "HUD Capture Exclusion (DeskDive)",
         "ok": bool(cfg.exclude_hud_from_capture),
-        "detail": "WDA_EXCLUDEFROMCAPTURE active (Igris invisible to AI screenshots)" if cfg.exclude_hud_from_capture else "Disabled",
+        "detail": "WDA_EXCLUDEFROMCAPTURE active (Zero invisible to AI screenshots)" if cfg.exclude_hud_from_capture else "Disabled",
     })
     rows.append({
         "name": "Speed Mode (Skydive)",
@@ -98,6 +94,6 @@ def run_diagnostics(
     rows.append({
         "name": "MCP Server (Claude/Cursor/Codex)",
         "ok": True,
-        "detail": "Run: .venv\\Scripts\\python.exe -m freefall_win.igris_mcp",
+        "detail": "Run: .venv\\Scripts\\python.exe -m zero_app.igris_mcp",
     })
     return rows

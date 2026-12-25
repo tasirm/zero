@@ -19,7 +19,7 @@ from typing import Optional
 from .config import CONFIG_DIR, NVIDIA_NIM_BASE_URL, VENDOR_ENV_MAP
 from .key_pool import KeyPool, POOL_VENDORS
 
-SERVICE_NAME = "FreefallWindowsGUI"
+SERVICE_NAME = "ZeroDesktopAI"
 DPAPI_FALLBACK_FILE = CONFIG_DIR / "keys.dpapi"
 
 
@@ -205,9 +205,8 @@ def key_status_map() -> dict[str, bool]:
     return {v: bool(get_key(v)) for v in ("gemini", "openrouter", "nvidia", "openai", "anthropic", "deepseek")}
 
 
-def brain_key_env(strictly_free: bool = True, rotation_mode: str = "failover", provider_spec: str = "") -> dict[str, str]:
-    """Build environment dict to pass ONLY to the spawned Freefall brain process.
-    Selects the active healthy key from each pool and wires NVIDIA NIM via openai-compatible."""
+def engine_key_env(strictly_free: bool = True, rotation_mode: str = "failover", provider_spec: str = "") -> dict[str, str]:
+    """Build environment dict of active healthy keys for direct provider calls."""
     _ensure_migrated()
     env: dict[str, str] = {}
     allowed_vendors = ("gemini", "openrouter", "nvidia") if strictly_free else tuple(VENDOR_ENV_MAP.keys())
@@ -216,10 +215,9 @@ def brain_key_env(strictly_free: bool = True, rotation_mode: str = "failover", p
         if not val:
             continue
         if vendor == "nvidia":
-            # Only route openai-compatible to NVIDIA NIM when using an nvidia:* model!
             if (provider_spec or "").lower().startswith("nvidia:"):
                 env["OPENAI_COMPATIBLE_API_KEY"] = val
-                env["FREEFALL_OPENAI_COMPATIBLE_BASE_URL"] = NVIDIA_NIM_BASE_URL
+                env["ZERO_OPENAI_COMPATIBLE_BASE_URL"] = NVIDIA_NIM_BASE_URL
         else:
             env_name = VENDOR_ENV_MAP.get(vendor, "")
             if env_name:

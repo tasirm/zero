@@ -4,9 +4,8 @@
 [![GitHub](https://img.shields.io/badge/GitHub-%40tasirm-6366f1?style=flat-square&logo=github)](https://github.com/tasirm)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%2F%2010-0078D4?style=flat-square)](#quick-start)
 [![Cost](https://img.shields.io/badge/Cost-%240%20Free%20Tier-34d399?style=flat-square)](#multi-key-free-pools)
-[![Tests](https://img.shields.io/badge/Tests-27%2F27%20Passing-34d399?style=flat-square)](#running-tests)
+[![Tests](https://img.shields.io/badge/Tests-Passing-34d399?style=flat-square)](#running-tests)
 
-**Looking for a free OpenAI Skydive alternative for Windows?**  
 **Zero** is a fast, open-source autonomous **AI voice & screen desktop agent for Windows 11 & 10** — built as a **$0 free-tier alternative to OpenAI Skydive** and a Windows-first alternative to **DeskDive**.
 
 Crafted by **Tasir** ([@tasirm](https://github.com/tasirm)) · Live site: **[https://askzero.vercel.app](https://askzero.vercel.app)**
@@ -15,33 +14,16 @@ Crafted by **Tasir** ([@tasirm](https://github.com/tasirm)) · Live site: **[htt
 
 ---
 
-## Why Zero? (Zero vs OpenAI Skydive vs DeskDive)
-
-| Feature | **Zero (@tasirm)** | **OpenAI Skydive** | **DeskDive** |
-|---|---|---|---|
-| **Monthly Cost** | **$0** (free-tier + zero-API) | $100 – $500/mo (Pro/Business) | $0 software + API / Ollama |
-| **Model Choice** | Gemini, NVIDIA Nemotron, OpenRouter, Ollama | OpenAI only (GPT-6.1 Terra) | DeepSeek, Gemini Live, Ollama |
-| **Multi-Key Rotation Pool** | **Yes** (Failover + Round-Robin on `429`) | No | No |
-| **Hinglish & Indian English** | **Yes** (`en-IN` + instant Hinglish commands) | English-focused | No |
-| **HUD Hidden From AI Capture** | **Yes** (`WDA_EXCLUDEFROMCAPTURE`) | Yes | Yes |
-| **Zero-API Windows Actions** | **Full suite** (UIA clicker, apps, media, tiling, files) | No | Minimal |
-| **Precision Pointer Calibration** | **0–1 px UIA accuracy**, live Test Crosshair, X/Y offset | Built-in | Standard |
-| **Built-in MCP Server** | **Yes** (`zero_app.igris_mcp`) | No | Yes (`deskdive mcp`) |
-| **Platforms** | Windows 11 / 10 | macOS & Windows | Linux, macOS, Windows |
-
----
-
 ## Key Features
 
-- **\$0 Free-Tier Multi-Key Pools** — Rotate encrypted API keys across **Google Gemini**, **NVIDIA Nemotron (NIM)**, and **OpenRouter** with automatic `429` cooldown failover and round-robin load balancing. All keys stay encrypted in Windows Credential Manager.
-- **Skydive-Style Precision Cursor & Guide Arrows** — Luminous halo, rounded precision pointer, breathing listening ring, curved glowing Bezier arrows straight to Windows 11 taskbar icons, and live reticle calibration (`0–1 px` UIA round-trip accuracy).
-- **Hinglish & Indian English Voice Understanding** — Say `"bhai Edge kholo"`, `"volume kam karo"`, `"notepad mein hello world likho"`, `"edge kahan hai"`, `"screenshot le lo"`, `"ruk jao"` and Zero acts instantly with zero API cost.
-- **Hands-Free Always Listening + Barge-In** — Continuous local VAD with 0.5s pre-buffer, `0.70s` silence cutoff, local silence trimming (**84% smaller audio uploads**), warm keep-alive TLS pool (**−495 ms**), and natural Edge Neural TTS voices.
-- **Zero-API Instant Engine** — Universal UI Automation clicker, smart Windows Start Menu `.lnk` + typo app resolver, volume/media/brightness control, window tiling & workspaces, quick notes/timers, Downloads organizer with undo, and Screen OCR/translation.
-- **Gemini Live Streaming** — Optional bidirectional WebSocket streaming session for ultra-low-latency screen reasoning.
-- **Hard Local Privacy & Safety** — `WDA_EXCLUDEFROMCAPTURE` hides Zero's HUD from screenshots, password managers (1Password, Bitwarden, KeePassXC, Dashlane, LastPass, Proton Pass, Credential Manager) are blacked out before leaving your PC, `Esc × 2` kill switch, focus guard (never types into itself), and mouse takeover detection.
-- **Phone Remote & Mini-Dock** — Park a translucent Mini-Dock at your screen edge or control Zero from your phone over token-protected Wi-Fi.
-- **MCP Server Included** — Connect Zero safely to Claude Code, Cursor, or Codex via stdio JSON-RPC (`python -m zero_app.igris_mcp`).
+- **$0 Free-Tier Multi-Key Pools & Cross-Provider Failover** — Rotate encrypted API keys across **Google Gemini**, **NVIDIA Nemotron (NIM)**, and **OpenRouter** with automatic `429` cooldown failover, round-robin balancing, and seamless mid-task fallback to your secondary provider.
+- **Unified Multi-Layer Screen Perception** — Fuses **content-prioritized Windows UI Automation** (depth 12, finds folders/files inside File Explorer ahead of window chrome), **Desktop icon scanning**, **taskbar detection**, **Explorer directory awareness**, and a **persistent offline `Windows.Media.Ocr` worker** (~8× faster than spawning PowerShell).
+- **Pixel-Level Visual Grounding** — Set-of-Mark (`#N`) bounding boxes with label collision avoidance, `0..1000` normalized ruler grid, **2-pass `3×` zoom-crop refinement**, perceptual MAD before/after verification with auto-retry, and exact `(sx, sy)` pixel telemetry in the activity feed & history.
+- **Interactive `Map` Overlay & Follow-Up Memory** — Click **`Map`** (or say `"inspect screen"`) to inspect every detected UIA/Desktop/Taskbar/OCR box and click any element to copy its pixel assertion. Say `"where is Projects"` → **`"open it"`** for instant 0-API follow-up action. Auto-scrolls Explorer/browser panes when searching off-screen items.
+- **Semantic Screen Inventory (0-API)** — Ask `"what is on my screen"`, `"list files"`, or `"list options"` for a clean breakdown of visible files/folders/drives, tabs/menus, buttons, Desktop icons, taskbar apps, and OCR text.
+- **Hinglish & Indian English Voice + Adaptive VAD** — Continuous local VAD with rolling ambient noise-floor calibration, `0.70s` silence cutoff, local silence trimming, warm keep-alive TLS pool (only when Gemini STT is enabled), and Edge Neural TTS voices.
+- **Security & Privacy by Design** — `WDA_EXCLUDEFROMCAPTURE` hides Zero's HUD, password managers are blacked out, **offline OCR automatically masks visible API keys** (`AIza...`, `sk-...`, `nvapi-...`, `ghp_...`) before cloud upload, screen text is isolated inside `<screen_data trust="untrusted">` delimiters against prompt injection, and the optional Phone Remote uses one-time token → `HttpOnly SameSite=Strict` cookie exchange + rate limiting.
+- **MCP Server Included** — Connect Zero safely to Claude Code, Cursor, or Codex via stdio JSON-RPC (`python -m zero_app.zero_mcp`, or legacy alias `zero_app.igris_mcp`).
 
 ---
 
@@ -63,7 +45,7 @@ python -m venv .venv
 ### Prerequisites
 - Windows 11 or Windows 10 (64-bit)
 - Python 3.11+
-- Zero external binaries required — runs natively on Python with optional free API keys:
+- Zero external binaries required — runs natively with optional free API keys:
   - [Google AI Studio (Gemini Flash-Lite)](https://aistudio.google.com/apikey)
   - [NVIDIA Build (Nemotron NIM)](https://build.nvidia.com)
   - [OpenRouter Free](https://openrouter.ai/keys)
@@ -77,7 +59,7 @@ python -m venv .venv
   "mcpServers": {
     "zero": {
       "command": "C:\\path\\to\\zero\\.venv\\Scripts\\python.exe",
-      "args": ["-m", "zero_app.igris_mcp"]
+      "args": ["-m", "zero_app.zero_mcp"]
     }
   }
 }
@@ -85,29 +67,16 @@ python -m venv .venv
 
 ---
 
-## Running Tests
+## Running Tests & Pixel-Accuracy Benchmark
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -v
-# 27 passed
+.\.venv\Scripts\python.exe scripts\bench_grounding.py
 ```
 
 ---
 
-## Frequently Asked Questions (FAQ)
-
-**Is Zero really a free alternative to OpenAI Skydive?**  
-Yes. Zero is free software and defaults to `Strictly Free Mode`, routing everyday actions through a local zero-API engine and visual tasks through free-tier Gemini Flash-Lite, NVIDIA Nemotron, and OpenRouter keys.
-
-**Does Zero work on Windows 11 laptops with low RAM?**  
-Yes. Zero was engineered and tested on an everyday Intel i5-5300U laptop with 8 GB RAM and integrated graphics.
-
-**Does Zero understand Hinglish and Indian English?**  
-Yes. Enable Hinglish mode (`en-IN`, on by default) to use natural Hindi+English voice commands alongside standard English.
-
----
-
-## Author & Credits
+## Author
 - **Creator:** Tasir — GitHub [@tasirm](https://github.com/tasirm)
 - **Website:** [https://askzero.vercel.app](https://askzero.vercel.app)
 - **Architecture:** 100% standalone native multi-provider AI engine (no external runtime required).

@@ -25,15 +25,18 @@ _STT_CLIENT = httpx.Client(
 )
 
 
-def warm_stt_connection() -> None:
-    """Pre-warm TLS keep-alive connection to Gemini API in the background on startup."""
+def warm_stt_connection(enabled: bool = True) -> None:
+    """Pre-warm TLS keep-alive connection to Gemini API only when Gemini STT is enabled."""
+    if not enabled:
+        return
+
     def _warm():
         try:
             _STT_CLIENT.head("https://generativelanguage.googleapis.com/", timeout=4.0)
         except Exception:
             pass
 
-    threading.Thread(target=_warm, name="IgrisSTTWarm", daemon=True).start()
+    threading.Thread(target=_warm, name="ZeroSTTWarm", daemon=True).start()
 
 
 def _trim_wav_silence(wav_bytes: bytes, threshold: int = 900) -> bytes:
@@ -209,6 +212,7 @@ class AlwaysListener:
         self.on_utterance = on_utterance
         self.sample_rate = sample_rate
         self.speech_threshold = speech_threshold
+        self._noise_floor = 450.0  # Adaptive rolling ambient RMS floor
         self.silence_s = silence_s
         self.max_utterance_s = max_utterance_s
 
@@ -269,7 +273,11 @@ class AlwaysListener:
                 self._prebuf.append(raw)
                 if len(self._prebuf) > 8:  # ~0.5s pre-buffer @ 1024 samples/16kHz
                     self._prebuf.pop(0)
-                if peak >= self.speech_threshold:
+                # Adaptive noise-floor calibration: tracks fan/room noise smoothly without drifting on speech
+                if peak < self.speech_threshold:
+                    self._noise_floor = self._noise_floor * 0.94 + peak * 0.06
+                dyn_threshold = max(int(self.speech_threshold * 0.72), min(5200, int(self._noise_floor * 3.1 + 450)))
+                if peak >= dyn_threshold:
                     self._speech_frames += 1
                     if self._speech_frames >= 4:  # Require ~250ms sustained voice (ignore bumps/clicks/noise)
                         self._in_speech = True
@@ -282,7 +290,8 @@ class AlwaysListener:
                     self._speech_frames = 0
             else:
                 self._buf.append(raw)
-                if peak >= int(self.speech_threshold * 0.70):
+                dyn_hold = max(int(self.speech_threshold * 0.50), int(self._noise_floor * 2.2 + 300))
+                if peak >= dyn_hold:
                     self._last_voice_ts = now
                 if (now - self._last_voice_ts) >= self.silence_s or (now - self._utt_start_ts) >= self.max_utterance_s:
                     chunks = self._buf

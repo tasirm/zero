@@ -14,6 +14,7 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 HISTORY_FILE = CONFIG_DIR / "history.jsonl"
 QUOTA_FILE = CONFIG_DIR / "quota.json"
 APP_NOTES_FILE = CONFIG_DIR / "app-notes.json"
+CALIBRATION_FILE = CONFIG_DIR / "calibration.json"
 
 # Curated model presets. "free": True means zero-cost tier exists.
 MODEL_PRESETS: list[dict[str, Any]] = [
@@ -381,4 +382,31 @@ def save_app_notes(notes: dict[str, list[str]], path: Path = APP_NOTES_FILE) -> 
             cleaned[app.strip()] = vals
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(cleaned, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load_calibration_profiles(path: Path = CALIBRATION_FILE) -> dict[str, tuple[int, int]]:
+    """Per-app pointer offset profiles: {'chrome.exe': (ox, oy), ...}."""
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        out: dict[str, tuple[int, int]] = {}
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if isinstance(v, (list, tuple)) and len(v) == 2:
+                    out[str(k).lower()] = (int(v[0]), int(v[1]))
+        return out
+    except Exception:
+        return {}
+
+
+def save_calibration_profile(app_exe: str, offset_x: int, offset_y: int, path: Path = CALIBRATION_FILE) -> None:
+    if not app_exe:
+        return
+    profiles = load_calibration_profiles(path)
+    profiles[app_exe.strip().lower()] = (int(offset_x), int(offset_y))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({k: [v[0], v[1]] for k, v in profiles.items()}, indent=2), encoding="utf-8")
     os.replace(tmp, path)

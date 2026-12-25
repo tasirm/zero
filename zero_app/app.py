@@ -45,6 +45,7 @@ from .power_guard import PowerGuard
 from .quota import QuotaGuard
 from .remote_server import PhoneRemoteServer
 from .routines import RoutineStore
+from .screen_map_overlay import ScreenMapOverlay
 from .settings_dialog import SettingsDialog
 from .smart_actions import pick_model_profile, try_smart_local_action
 from .theme import build_qss, make_app_icon
@@ -82,6 +83,8 @@ class Bridge(QObject):
     live_text = Signal(str)
     live_state = Signal(bool, str)
     brain_started = Signal(bool, str)
+    screen_map_ready = Signal(list, str)
+    wake_requested = Signal()
 
 
 class ZeroController:
@@ -97,7 +100,7 @@ class ZeroController:
             on_utterance=lambda wav: self.bridge.always_utterance.emit(wav),
             silence_s=0.70,
         )
-        warm_stt_connection()
+        warm_stt_connection(enabled=(self.cfg.stt_backend == "gemini"))
         self.tts = NeuralTTS(voice=self.cfg.neural_voice)
         self.clipboard_mgr = ClipboardManager()
         self.routines = RoutineStore()
@@ -115,10 +118,15 @@ class ZeroController:
         )
         self._task_busy = False
         self._last_power_mode = "normal"
+        self._cancel_event = threading.Event()
+        self._last_located: dict[str, Any] | None = None
+        self._last_status_text = "Ready"
+        self._last_reply_text = ""
         self.remote = PhoneRemoteServer(
             on_task=lambda txt: self.bridge.remote_task.emit(txt),
             on_stop=lambda: self.bridge.remote_stop.emit(),
             port=self.cfg.remote_port,
+            status_getter=lambda: {"status": self._last_status_text, "last_reply": self._last_reply_text},
         )
         self.bridge = Bridge()
         self._stop_requested = False
@@ -132,13 +140,13 @@ class ZeroController:
         self.qt_app.setQuitOnLastWindowClosed(False)
         self.qt_app.setWindowIcon(make_app_icon("idle"))
 
-        # Executor
+        # Executor (shares single cancellation Event with ZeroEngine)
         self.executor = CommandExecutor(
             uia=self.uia,
             drive=self.drive,
             on_overlay=lambda evt: self.bridge.overlay_event.emit(evt),
             on_say=lambda txt: self.bridge.say_event.emit(txt),
-            is_stopped=lambda: self._stop_requested,
+            is_stopped=lambda: self._cancel_event.is_set() or self._stop_requested,
         )
         self.executor.pointer_offset_x = self.cfg.pointer_offset_x
         self.executor.pointer_offset_y = self.cfg.pointer_offset_y
@@ -150,8 +158,15 @@ class ZeroController:
             uia=self.uia,
             executor=self.executor,
             on_event=lambda evt: self.bridge.brain_event.emit(evt),
+            cancel_event=self._cancel_event,
+            memory_getter=self.memory.summary_prompt,
         )
         self.client = self.brain
+        self.screen_map_overlay = ScreenMapOverlay(
+            on_selected=lambda el, assertion: self.popover.add_step(
+                f"📌 Copied #{el.id} [{el.source}] {el.text[:28]} @ ({el.cx}, {el.cy})", "#D2F56A"
+            )
+        )
 
         # UI components (overlay stays HIDDEN when idle — zero click interference!)
         self.overlay = CompanionOverlay()
@@ -235,6 +250,8 @@ class ZeroController:
         self.bridge.live_text.connect(self._handle_live_text)
         self.bridge.live_state.connect(self._handle_live_state)
         self.bridge.brain_started.connect(self._on_brain_started)
+        self.bridge.screen_map_ready.connect(self._show_screen_map_overlay)
+        self.bridge.wake_requested.connect(self._wake_popover)
 
         # Periodic UI updater (audio ring + Private Mode border + quota timer)
         self._ui_timer = QTimer(self.qt_app)
@@ -277,7 +294,23 @@ class ZeroController:
             return
         self.popover.add_step(f"✓ {msg}", "#34C77B")
 
+    def _show_screen_map_overlay(self, elements: list, summary: str) -> None:
+        self.screen_map_overlay.show_map(elements, summary)
+
+    def _wake_popover(self) -> None:
+        self.popover.show_near_tray()
+
+    def _toast(self, title: str, message: str) -> None:
+        try:
+            if not self.popover.isVisible():
+                self.tray.showMessage(title, message[:200], QSystemTrayIcon.MessageIcon.Information, 3500)
+        except Exception:
+            pass
+
     def quit(self) -> None:
+        from .screen_map import shutdown_ocr_worker
+
+        self._cancel_event.set()
         self.gemini_live.stop()
         self.notes_timers.cancel_all_timers()
         self.remote.stop()
@@ -286,6 +319,8 @@ class ZeroController:
         self.hooks.stop()
         self.drive.release_all()
         self.brain.stop()
+        shutdown_ocr_worker()
+        self.screen_map_overlay.close()
         self.overlay.close()
         self.confirm_pill.close()
         self.caption_bubble.close()
@@ -481,6 +516,7 @@ class ZeroController:
         if not text:
             return
         self._stop_requested = False
+        self._cancel_event.clear()
         self._last_task_text = text
 
         # 0) Hinglish / Indian English normalization (zero latency!)
@@ -628,19 +664,67 @@ class ZeroController:
         if self.cfg.show_captions:
             self.caption_bubble.show_caption(f'Running: "{text}"', 2600, show_cancel=True)
 
+        # 0.85) SAVE LAST TASK AS MACRO/ROUTINE (0-API replay!)
+        m_savetask = _re.match(r"^save\s+(?:the\s+)?last\s+task\s+as\s+(.+)$", text.strip(), _re.I)
+        if m_savetask:
+            rname = m_savetask.group(1).strip().lower()
+            recent = self.timeline.recent_lines(8)
+            if recent:
+                self.routines.start_recording(rname)
+                for line_cmd, m_mode in recent:
+                    self.routines.record_step(line_cmd, m_mode)
+                saved_name, cnt = self.routines.stop_recording()
+                self.popover.add_step(f'💾 Saved routine "{saved_name}" ({cnt} steps)', "#34C77B")
+            else:
+                self.popover.add_step("No recent actions to save yet.", "#F5A623")
+            return
+
+        # 0.88) FOLLOW-UP TARGET MEMORY: "open it" / "click it" / "double click it" / "right click it"
+        if self._last_located and low_txt in (
+            "open it", "click it", "double click it", "double-click it", "press it", "right click it", "select it",
+        ):
+            loc = self._last_located
+            cx, cy = int(loc["cx"]), int(loc["cy"])
+            is_right = "right" in low_txt
+            is_double = ("open" in low_txt or "double" in low_txt)
+            self.popover.set_task_title(f"{text} → {loc['name']}")
+            if self.cfg.mode == "drive":
+                if self.popover.isVisible():
+                    self.popover.hide()
+                    time.sleep(0.05)
+                self.drive.click(cx, cy, button="right" if is_right else "left", count=2 if is_double else 1)
+                self.overlay.handle_overlay_event({"kind": "reticle", "x": cx, "y": cy, "label": loc["name"], "color": "#34D399", "ttl_ms": 1800})
+                self.popover.add_step(f"⚡ {text} → '{loc['name']}' @ ({cx}, {cy}) · 0 API", "#34C77B")
+                self.quota.record_request(self._active_provider, instant=True)
+                self._refresh_quota_ui()
+                append_history({"mode": self.cfg.mode, "line": f"{'double' if is_double else 'click'} {cx} {cy}", "text": text, "sx": cx, "sy": cy, "source": "followup", "status": "ok"})
+                return
+            elif self.cfg.mode == "dry-run":
+                self.overlay.handle_overlay_event({"kind": "ghost_click", "x": cx, "y": cy, "label": loc["name"]})
+                self.popover.add_step(f"Dry-run: would act on '{loc['name']}' @ ({cx}, {cy})", "#5B8CFF")
+                return
+
         # 0.9) LIVE SCREEN MAP INSPECTOR: "inspect screen" / "show screen map" / "what can you see"
-        if low_txt in ("inspect screen", "show screen map", "screen map", "what can you see", "show elements", "show boxes"):
+        if low_txt in ("inspect screen", "show screen map", "screen map", "show elements", "show boxes"):
             self.inspect_screen_map()
             return
 
+        # 0.92) SEMANTIC SCREEN INVENTORY (0-API): "what is on my screen" / "list files" / "list options"
+        if low_txt in (
+            "what is on my screen", "whats on my screen", "what's on my screen",
+            "what can you see", "list files", "list folders", "list options", "describe screen",
+        ):
+            self.describe_screen_inventory()
+            return
+
         # 1) SMART VISUAL LOCATOR: "where is <folder/file/button/app>" / "locate <X>" / "how to open <app>"
-        #    Checks what is VISIBLY on screen FIRST (Active Window UIA -> Desktop -> Taskbar -> Offline OCR)
+        #    Checks what is VISIBLY on screen FIRST (Active Window UIA -> Desktop -> Taskbar -> Offline OCR -> Auto-Scroll)
         #    and NEVER hijacks folder/file lookups into Start -> Search!
         guide_m = _re.search(r"(?:(how\s+to\s+(?:open|launch|start|find))|where\s+is|show\s+me|point\s+(?:to|at|on)|locate)\s+(.+)", text.strip(), _re.I)
         if guide_m:
             is_how_to = bool(guide_m.group(1))
             app_query = guide_m.group(2).strip(" ?.!'\"")
-            if self._locate_visible_target(app_query, allow_start_fallback=is_how_to):
+            if self._locate_visible_target(app_query, allow_start_fallback=is_how_to, allow_scroll=not is_how_to):
                 self.popover.set_task_title(text)
                 self.popover.add_step(f"▶ {text}", "#F2F4F8")
                 self.quota.record_request(self._active_provider, instant=True)
@@ -765,6 +849,7 @@ class ZeroController:
 
     def stop_all(self) -> None:
         self._stop_requested = True
+        self._cancel_event.set()
         self.tts.stop()
         self.drive.release_all()
         self.hooks.detect_takeover = False
@@ -772,6 +857,8 @@ class ZeroController:
         self.client.send_escape_stop()
         self.overlay.set_state("paused", "Stopped (Esc×2)", ttl_s=2.0)
         self.popover.set_status("Stopped", "#F5A623", busy=False)
+        self._last_status_text = "Stopped"
+        self.remote.set_status("Stopped")
         self.popover.add_step("■ Stopped by user", "#F5A623")
         self.tray.setIcon(make_app_icon("paused"))
 
@@ -808,10 +895,12 @@ class ZeroController:
     def _draw_point_guide(self, name: str, rect: tuple[int, int, int, int], source: str, color: str = "#34D399") -> None:
         cx = (rect[0] + rect[2]) // 2 + int(self.cfg.pointer_offset_x)
         cy = (rect[1] + rect[3]) // 2 + int(self.cfg.pointer_offset_y)
+        self._last_located = {"name": name, "rect": rect, "cx": cx, "cy": cy, "source": source}
+        self.memory.record(f"locate {name}", f"Found {name} @ ({cx},{cy}) via {source}")
         _, _, sw, sh = primary_screen_rect()
         start_x = sw // 2
         start_y = max(140, sh // 2 - 40)
-        msg = f'Found "{name}" right here ({source} · {cx}, {cy}).'
+        msg = f'Found "{name}" ({source} · {cx}, {cy}). Say "open it" to open.'
         self.overlay.handle_overlay_event({"kind": "clear"})
         self.overlay.handle_overlay_event({"kind": "highlight", "rect": rect, "label": name, "color": color, "ttl_ms": 9500})
         self.overlay.handle_overlay_event({"kind": "reticle", "x": cx, "y": cy, "label": f"{name} ({cx},{cy})", "color": color, "ttl_ms": 9500})
@@ -819,38 +908,28 @@ class ZeroController:
         self.overlay.handle_overlay_event({"kind": "move_companion", "x": cx, "y": cy, "label": name, "ghost": False})
         self.overlay.handle_overlay_event({"kind": "answer", "label": msg, "ttl_ms": 9500})
         self.popover.add_step(f"🎯 {name} @ ({cx}, {cy}) · {source}", "#34C77B")
+        self._last_reply_text = msg
         if self.cfg.speak_replies:
             self.tts.speak(f"Found {name} right here.", rate=self.cfg.tts_rate)
 
-    def _locate_visible_target(self, query: str, allow_start_fallback: bool = False) -> bool:
-        """Multi-layer visual lookup: Active Window UIA -> Desktop -> Taskbar -> Offline OCR -> (optional Start)."""
-        clean_q = (query or "").strip().strip('"').strip("'").rstrip("?.!")
-        if not clean_q:
-            return False
-
-        # 1) Full-tree Active Window UIA search (ignores max_elements cap — finds the 300th folder in Explorer!)
-        fg = frontmost_window()
-        target_hwnd = (fg.hwnd if fg and fg.pid != os.getpid() and fg.hwnd else 0) or self._last_user_hwnd
+    def _locate_single_pass(self, clean_q: str, target_hwnd: int) -> bool:
         if target_hwnd:
             hit_u = self.uia.find_element_by_name(target_hwnd, clean_q)
             if hit_u:
                 self._draw_point_guide(hit_u["name"], hit_u["rect"], f"UIA {hit_u['role']}", "#34D399")
                 return True
 
-        # 2) Visible Desktop icons/folders/shortcuts
         hit_d = self.uia.find_desktop_icon(clean_q)
         if hit_d:
             self._draw_point_guide(hit_d["name"], hit_d["rect"], "Desktop", "#38BDF8")
             return True
 
-        # 3) Windows taskbar pinned/running buttons
         hit_tb = self.uia.find_taskbar_app(clean_q)
         if hit_tb:
             tb_name = hit_tb["name"].split(" - ")[0].strip()
             self._draw_point_guide(tb_name, hit_tb["rect"], "Taskbar", "#38BDF8")
             return True
 
-        # 4) Offline Windows.Media.Ocr (finds text in PDFs, images, terminals, canvas apps, remote desktops!)
         frame = self.capturer.grab("screen", "", self.cfg.frame_max_width, self.cfg.jpeg_quality, self.cfg.blackout_password_managers, force_send=True)
         if frame is not None:
             from .screen_map import match_elements, ocr_frame_to_elements
@@ -861,14 +940,65 @@ class ZeroController:
                 best = matches[0][1]
                 self._draw_point_guide(best.text[:48], best.rect, "OCR", "#D2F56A")
                 return True
+        return False
 
-        # 5) Only suggest Start -> Search when explicitly asked "how to open <app>"
+    def _locate_visible_target(self, query: str, allow_start_fallback: bool = False, allow_scroll: bool = True) -> bool:
+        """Multi-layer visual lookup with auto-scroll search loop (up to 3 viewports)."""
+        clean_q = (query or "").strip().strip('"').strip("'").rstrip("?.!")
+        if not clean_q:
+            return False
+
+        fg = frontmost_window()
+        target_hwnd = (fg.hwnd if fg and fg.pid != os.getpid() and fg.hwnd else 0) or self._last_user_hwnd
+
+        # Pass 0: current viewport
+        if self._locate_single_pass(clean_q, target_hwnd):
+            return True
+
+        # Auto-scroll search loop when target may be slightly below the fold in Explorer/browser
+        if allow_scroll and target_hwnd and self.cfg.mode == "drive" and not self._cancel_event.is_set():
+            if self.popover.isVisible():
+                self.popover.hide()
+            focus_window(target_hwnd)
+            for _step in range(3):
+                if self._cancel_event.is_set():
+                    break
+                _, _, sw, sh = primary_screen_rect()
+                self.drive.scroll(sw // 2, sh // 2, dx=0, dy=-6)
+                time.sleep(0.32)
+                if self._locate_single_pass(clean_q, target_hwnd):
+                    return True
+
         if allow_start_fallback:
             return self._show_visual_app_guide(clean_q)
         return False
 
+    def describe_screen_inventory(self) -> None:
+        """Zero-API semantic summary of all visible files, folders, options, buttons, and OCR text."""
+        self.popover.add_step("👁 Reading visible files, folders & options...", "#38BDF8")
+
+        def _worker():
+            from .screen_map import (
+                build_scene_map,
+                detect_explorer_folder_path,
+                format_scene_summary,
+            )
+
+            fg = frontmost_window()
+            target_hwnd = (fg.hwnd if fg and fg.pid != os.getpid() and fg.hwnd else 0) or self._last_user_hwnd
+            frame = self.capturer.grab("screen", "", self.cfg.frame_max_width, self.cfg.jpeg_quality, self.cfg.blackout_password_managers, force_send=True)
+            elements = build_scene_map(
+                self.uia, frame, active_hwnd=target_hwnd, include_desktop=True, include_taskbar=True, include_ocr=True
+            )
+            folder = detect_explorer_folder_path(target_hwnd) if fg and "explorer" in (fg.exe or "").lower() else ""
+            summary = format_scene_summary(elements, active_folder=folder, max_per_group=10)
+            self._last_reply_text = summary
+            self.bridge.say_event.emit(summary)
+
+        threading.Thread(target=_worker, name="ZeroInventory", daemon=True).start()
+
     def inspect_screen_map(self) -> None:
-        """Overlay all visible UIA, Desktop, Taskbar & OCR bounding boxes for pixel-level accuracy verification."""
+        """Launch interactive click-to-inspect Screen Map overlay for all UIA/Desktop/Taskbar/OCR elements."""
         self.popover.add_step("🗺 Scanning all visible UIA + Desktop + Taskbar + OCR elements...", "#38BDF8")
 
         def _worker():
@@ -885,21 +1015,11 @@ class ZeroController:
                 include_taskbar=True,
                 include_ocr=True,
             )
-            self.bridge.overlay_event.emit({"kind": "clear"})
-            color_map = {"uia": "#34D399", "desktop": "#38BDF8", "taskbar": "#FBBF24", "ocr": "#D2F56A"}
             counts: dict[str, int] = {"uia": 0, "desktop": 0, "taskbar": 0, "ocr": 0}
             for el in elements:
                 counts[el.source] = counts.get(el.source, 0) + 1
-            for el in elements[:48]:
-                lbl = f"#{el.id} {el.text[:18]}" if el.text else f"#{el.id}"
-                self.bridge.overlay_event.emit({
-                    "kind": "highlight",
-                    "rect": el.rect,
-                    "label": lbl,
-                    "color": color_map.get(el.source, "#38BDF8"),
-                    "ttl_ms": 6500,
-                })
             summary = f"Map: {len(elements)} items (UIA {counts['uia']} · Desktop {counts['desktop']} · Taskbar {counts['taskbar']} · OCR {counts['ocr']})"
+            self.bridge.screen_map_ready.emit(elements, summary)
             self.bridge.say_event.emit(summary)
 
         threading.Thread(target=_worker, name="ZeroScreenMap", daemon=True).start()
@@ -1017,6 +1137,8 @@ class ZeroController:
 
     def _handle_say(self, text: str) -> None:
         clean = scrub_secret(text)
+        self._last_reply_text = clean[:240]
+        self.remote.set_status(self._last_status_text, self._last_reply_text)
         self.popover.add_step(f"💬 {clean}", "#749EFF")
         self.overlay.handle_overlay_event({"kind": "answer", "label": clean, "ttl_ms": 9000})
         if self.cfg.speak_replies:
@@ -1124,6 +1246,10 @@ class ZeroController:
                 hist_rec["sy"] = ty
             if src:
                 hist_rec["source"] = src
+            if isinstance(evt.get("timings"), dict):
+                hist_rec["timings"] = evt["timings"]
+            if "verified" in evt:
+                hist_rec["verified"] = bool(evt["verified"])
             append_history(hist_rec)
             return
 
@@ -1131,6 +1257,9 @@ class ZeroController:
             state = str(data.get("state", ""))
             if state == "done":
                 self.overlay.set_state("done", "Done", ttl_s=1.8)
+                self._last_status_text = "Ready"
+                self.remote.set_status("Ready", self._last_reply_text)
+                self._toast("Zero — Task Complete", self._last_reply_text or "Finished!")
             return
 
         if etype == "error":
@@ -1291,15 +1420,52 @@ class ZeroController:
         self.popover.update_quota(stat, self.quota.total_instant_saved())
 
 
+def _install_crash_logger() -> None:
+    import traceback
+    from .config import CONFIG_DIR
+
+    log_path = CONFIG_DIR / "error.log"
+
+    def _hook(exc_type, exc_val, exc_tb):
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n")
+                fh.write("".join(traceback.format_exception(exc_type, exc_val, exc_tb)))
+        except Exception:
+            pass
+        sys.__excepthook__(exc_type, exc_val, exc_tb)
+
+    sys.excepthook = _hook
+
+
 def run_app() -> int:
-    # Single-instance mutex on Windows
+    _install_crash_logger()
+    wake_event = None
     if sys.platform == "win32":
         import ctypes
 
-        mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Global\\ZeroDesktopSingleInstance")
-        if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        wake_event = ctypes.windll.kernel32.CreateEventW(None, False, False, "Global\\ZeroDesktopWakeEvent")
+        _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Global\\ZeroDesktopSingleInstance")
+        if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS -> wake existing UI!
+            if wake_event:
+                ctypes.windll.kernel32.SetEvent(wake_event)
             return 0
     qt_app = QApplication(sys.argv)
     qt_app.setApplicationName("Zero")
-    _controller = ZeroController(qt_app)
+    controller = ZeroController(qt_app)
+
+    if sys.platform == "win32" and wake_event:
+        import ctypes
+
+        def _wake_loop():
+            while True:
+                rc = ctypes.windll.kernel32.WaitForSingleObject(wake_event, 500)
+                if rc == 0:  # WAIT_OBJECT_0
+                    controller.bridge.wake_requested.emit()
+                if qt_app.closingDown():
+                    break
+
+        threading.Thread(target=_wake_loop, name="ZeroWakeListener", daemon=True).start()
+
     return qt_app.exec()

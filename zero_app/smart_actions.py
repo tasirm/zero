@@ -98,7 +98,8 @@ def take_screenshot_to_desktop() -> Path:
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     out = desktop / f"Zero_Screenshot_{ts}.png"
     x, y, w, h = primary_screen_rect()
-    with mss.mss() as sct:
+    mss_cls = getattr(mss, "MSS", mss.mss)
+    with mss_cls() as sct:
         raw = sct.grab({"left": x, "top": y, "width": w, "height": h})
         Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX").save(out)
     return out
@@ -346,7 +347,8 @@ def ai_vision_with_fallback(prompt: str, max_tokens: int = 400, rotation_mode: s
     from .win_platform import blackout_rects, list_visible_windows, password_manager_rects
 
     x, y, w, h = primary_screen_rect()
-    with mss.mss() as sct:
+    mss_cls = getattr(mss, "MSS", mss.mss)
+    with mss_cls() as sct:
         raw = sct.grab({"left": x, "top": y, "width": w, "height": h})
         img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
     pw_rects = password_manager_rects(list_visible_windows())

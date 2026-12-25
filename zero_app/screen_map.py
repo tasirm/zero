@@ -1,16 +1,20 @@
-"""Unified multi-layer screen perception engine for Zero Desktop AI.
+"""Unified multi-layer screen perception & intelligence engine for Zero Desktop AI.
 
 Fuses:
   1. Active window UI Automation elements (content-prioritized)
-  2. Visible Desktop icons (Progman / WorkerW / SysListView32)
-  3. Windows taskbar buttons
-  4. Offline Windows built-in OCR (Windows.Media.Ocr) word/line bounding boxes
+  2. Active File Explorer folder path + directory listing awareness
+  3. Visible Desktop icons (Progman / WorkerW / SysListView32)
+  4. Windows taskbar buttons
+  5. Persistent offline Windows.Media.Ocr daemon (~8x faster than spawning PowerShell)
+  6. OCR-based secret redaction (masks visible API keys before cloud upload)
+  7. Semantic scene classification (Files & Folders / Options & Controls / Tabs & Menus / Text)
 
 All coordinates are normalized into exact physical desktop pixels (left, top, right, bottom).
 """
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import os
@@ -24,7 +28,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, Optional
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from .capture import CapturedFrame
 
@@ -50,6 +54,19 @@ class SceneElement:
         return max(0, self.rect[2] - self.rect[0]) * max(0, self.rect[3] - self.rect[1])
 
 
+# Patterns matching secrets that must NEVER be uploaded to a cloud VLM in a screenshot.
+# Tolerates common OCR glyph confusions (I <-> l <-> 1, hyphen <-> en-dash).
+_SECRET_PATTERNS = re.compile(
+    r"(?:A[Il1]za[0-9A-Za-z\-_]{24,}|"
+    r"sk[\-\u2013\u2014](?:proj[\-\u2013\u2014]|or[\-\u2013\u2014]v1[\-\u2013\u2014])?[0-9A-Za-z\-_]{20,}|"
+    r"nvap[il1][\-\u2013\u2014][0-9A-Za-z\-_]{20,}|"
+    r"gh[pousr]_[0-9A-Za-z]{20,}|"
+    r"xox[baprs][\-\u2013\u2014][0-9A-Za-z\-]{18,}|"
+    r"AK[Il1]A[0-9A-Z]{16})",
+    re.I,
+)
+
+
 def box_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
     ix1 = max(a[0], b[0])
     iy1 = max(a[1], b[1])
@@ -73,18 +90,15 @@ def score_text_match(text: str, query: str) -> int:
         return 0
     if t == q:
         return 100
-    # Ignore trailing drive/paren hints like "Local Disk (D:)" vs "local disk d"
     t_norm = re.sub(r"[^a-z0-9]+", " ", t).strip()
     q_norm = re.sub(r"[^a-z0-9]+", " ", q).strip()
     if t_norm == q_norm:
         return 98
     if t_norm.startswith(q_norm + " ") or t_norm.startswith(q_norm):
         return 86
-    # Whole-word boundary hit
     if re.search(rf"(?:^|\s){re.escape(q_norm)}(?:\s|$)", t_norm):
         return 80
     if q_norm and q_norm in t_norm:
-        # Favor tighter matches over giant container sentences
         ratio = len(q_norm) / max(1, len(t_norm))
         return int(60 + min(15, ratio * 15))
     q_tokens = [tok for tok in q_norm.split() if len(tok) >= 2]
@@ -111,8 +125,10 @@ def dedupe_elements(elements: list[SceneElement], iou_threshold: float = 0.72) -
         duplicate = False
         for existing in kept:
             if box_iou(cand.rect, existing.rect) >= iou_threshold:
-                # If both have the same label or existing is UIA with higher priority, skip cand
-                if cand.text.strip().lower() == existing.text.strip().lower() or prio.get(existing.source, 0) >= prio.get(cand.source, 0):
+                if (
+                    cand.text.strip().lower() == existing.text.strip().lower()
+                    or prio.get(existing.source, 0) >= prio.get(cand.source, 0)
+                ):
                     duplicate = True
                     break
         if not duplicate:
@@ -134,14 +150,131 @@ def match_elements(elements: list[SceneElement], query: str, min_score: int = 40
     return scored
 
 
-# ---------------- Offline Windows Built-in OCR (Windows.Media.Ocr) ----------------
+def classify_element_group(el: SceneElement) -> str:
+    """Classify a SceneElement into a semantic category for screen understanding."""
+    if el.source == "desktop":
+        return "desktop"
+    if el.source == "taskbar":
+        return "taskbar"
+    if el.source == "ocr":
+        return "ocr"
+    role = (el.role or "").lower()
+    if role in ("listitem", "treeitem", "dataitem"):
+        return "files"
+    if role in ("menuitem", "tabitem"):
+        return "options"
+    if role in ("button", "hyperlink", "checkbox", "radio", "combobox", "edit", "slider"):
+        return "controls"
+    return "other"
+
+
+def format_scene_summary(
+    elements: list[SceneElement],
+    active_folder: str = "",
+    max_per_group: int = 12,
+) -> str:
+    """Human-readable & VLM-friendly summary of what files, options, and controls are on screen."""
+    groups: dict[str, list[str]] = {
+        "files": [],
+        "options": [],
+        "controls": [],
+        "desktop": [],
+        "taskbar": [],
+        "ocr": [],
+    }
+    for el in elements:
+        txt = (el.text or "").strip()
+        if not txt:
+            continue
+        grp = classify_element_group(el)
+        bucket = groups.get(grp)
+        if bucket is not None and txt not in bucket and len(bucket) < max_per_group:
+            bucket.append(txt[:42])
+
+    parts: list[str] = []
+    if active_folder:
+        parts.append(f"Open folder: {active_folder}")
+    labels = [
+        ("files", "Files / Folders / Drives"),
+        ("options", "Tabs / Menu options"),
+        ("controls", "Buttons / Inputs"),
+        ("desktop", "Desktop icons"),
+        ("taskbar", "Taskbar"),
+        ("ocr", "Visible text (OCR)"),
+    ]
+    for key, label in labels:
+        if groups[key]:
+            parts.append(f"{label}: " + ", ".join(groups[key]))
+    if not parts:
+        return "No named elements detected on screen."
+    return "\n".join(parts)
+
+
+def detect_explorer_folder_path(hwnd: int) -> str:
+    """Read the current directory path if hwnd is a Windows File Explorer window."""
+    if os.name != "nt" or not hwnd:
+        return ""
+    try:
+        import uiautomation as auto  # type: ignore
+
+        with auto.UIAutomationInitializerInThread():
+            root = auto.ControlFromHandle(hwnd)
+            if root is None:
+                return ""
+            # Windows 11/10 Explorer exposes current path inside breadcrumb toolbar or Edit control named 'Address'
+            queue = [(root, 0)]
+            deadline = time.monotonic() + 0.45
+            while queue and time.monotonic() < deadline:
+                ctrl, depth = queue.pop(0)
+                if depth > 9:
+                    continue
+                try:
+                    nm = (ctrl.Name or "").strip()
+                    if nm.lower().startswith("address:"):
+                        candidate = nm.split(":", 1)[1].strip()
+                        if candidate:
+                            return candidate
+                    if ctrl.ControlTypeName == "EditControl" and "address" in nm.lower():
+                        vp = ctrl.GetValuePattern()
+                        val = (vp.Value if vp else "").strip()
+                        if val and (re.match(r"^[A-Za-z]:\\", val) or val.lower() == "this pc"):
+                            return val
+                except Exception:
+                    pass
+                try:
+                    for ch in ctrl.GetChildren():
+                        queue.append((ch, depth + 1))
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return ""
+
+
+def list_explorer_dir_entries(folder_path: str, limit: int = 40) -> list[str]:
+    """Safely return sorted folder/file names inside an open Explorer directory."""
+    if not folder_path or not re.match(r"^[A-Za-z]:\\", folder_path):
+        return []
+    p = Path(folder_path)
+    if not p.exists() or not p.is_dir():
+        return []
+    try:
+        entries = sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
+        out = []
+        for e in entries[:limit]:
+            out.append(f"[DIR] {e.name}" if e.is_dir() else e.name)
+        return out
+    except Exception:
+        return []
+
+
+# ---------------- Persistent Offline Windows.Media.Ocr Worker ----------------
 
 _OCR_CACHE_LOCK = threading.Lock()
 _OCR_CACHE_HASH = ""
 _OCR_CACHE_ITEMS: list[dict[str, Any]] = []
 
-_PS_OCR_SCRIPT = r"""
-param([string]$ImgPath)
+_PS_OCR_DAEMON_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime] | Out-Null
@@ -159,39 +292,172 @@ function Await($WinRtTask, $ResultType) {
   return $netTask.Result
 }
 
-$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($ImgPath)) ([Windows.Storage.StorageFile])
-$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
-$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
 $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-if ($null -eq $engine) {
-  Write-Output '[]'
-  exit 0
-}
-$result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-$out = @()
-foreach ($line in $result.Lines) {
-  $minX = 999999; $minY = 999999; $maxX = 0; $maxY = 0
-  $words = @()
-  foreach ($w in $line.Words) {
-    $r = $w.BoundingRect
-    $x1 = [int][Math]::Round($r.X)
-    $y1 = [int][Math]::Round($r.Y)
-    $x2 = [int][Math]::Round($r.X + $r.Width)
-    $y2 = [int][Math]::Round($r.Y + $r.Height)
-    if ($x1 -lt $minX) { $minX = $x1 }
-    if ($y1 -lt $minY) { $minY = $y1 }
-    if ($x2 -gt $maxX) { $maxX = $x2 }
-    if ($y2 -gt $maxY) { $maxY = $y2 }
-    $words += @{ t = $w.Text; x1 = $x1; y1 = $y1; x2 = $x2; y2 = $y2 }
+[Console]::Out.WriteLine('__OCR_READY__')
+[Console]::Out.Flush()
+
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  $path = $line.Trim()
+  if ($path -eq '__QUIT__') { break }
+  if (-not $path -or -not (Test-Path -LiteralPath $path) -or $null -eq $engine) {
+    [Console]::Out.WriteLine('[]')
+    [Console]::Out.Flush()
+    continue
   }
-  if ($maxX -gt $minX -and $maxY -gt $minY) {
-    $out += @{ text = $line.Text; x1 = $minX; y1 = $minY; x2 = $maxX; y2 = $maxY; words = $words }
+  $stream = $null
+  try {
+    $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($path)) ([Windows.Storage.StorageFile])
+    $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+    $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+    $out = @()
+    foreach ($ln in $result.Lines) {
+      $minX = 999999; $minY = 999999; $maxX = 0; $maxY = 0
+      $words = @()
+      foreach ($w in $ln.Words) {
+        $r = $w.BoundingRect
+        $x1 = [int][Math]::Round($r.X)
+        $y1 = [int][Math]::Round($r.Y)
+        $x2 = [int][Math]::Round($r.X + $r.Width)
+        $y2 = [int][Math]::Round($r.Y + $r.Height)
+        if ($x1 -lt $minX) { $minX = $x1 }
+        if ($y1 -lt $minY) { $minY = $y1 }
+        if ($x2 -gt $maxX) { $maxX = $x2 }
+        if ($y2 -gt $maxY) { $maxY = $y2 }
+        $words += @{ t = $w.Text; x1 = $x1; y1 = $y1; x2 = $x2; y2 = $y2 }
+      }
+      if ($maxX -gt $minX -and $maxY -gt $minY) {
+        $out += @{ text = $ln.Text; x1 = $minX; y1 = $minY; x2 = $maxX; y2 = $maxY; words = $words }
+      }
+    }
+    $json = ConvertTo-Json -InputObject $out -Compress -Depth 4
+    if (-not $json) { $json = '[]' }
+    [Console]::Out.WriteLine($json)
+    [Console]::Out.Flush()
+  } catch {
+    [Console]::Out.WriteLine('[]')
+    [Console]::Out.Flush()
+  } finally {
+    if ($null -ne $stream) { $stream.Dispose() }
   }
 }
-$stream.Dispose()
-ConvertTo-Json -InputObject $out -Compress -Depth 4
 """
+
+
+class _PersistentOCRWorker:
+    """Resident PowerShell WinRT OCR worker — avoids ~1s process startup per call."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._script_path: Optional[Path] = None
+
+    def _ensure_started(self) -> bool:
+        if os.name != "nt":
+            return False
+        if self._proc is not None and self._proc.poll() is None:
+            return True
+        self.stop()
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".ps1", delete=False, mode="w", encoding="utf-8") as f:
+                self._script_path = Path(f.name)
+                f.write(_PS_OCR_DAEMON_SCRIPT)
+            self._proc = subprocess.Popen(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(self._script_path),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            assert self._proc.stdout is not None
+            ready = self._proc.stdout.readline().strip()
+            if ready != "__OCR_READY__":
+                self.stop()
+                return False
+            return True
+        except Exception:
+            self.stop()
+            return False
+
+    def recognize(self, png_path: Path, timeout_s: float = 6.0) -> Optional[list[dict[str, Any]]]:
+        with self._lock:
+            if not self._ensure_started():
+                return None
+            proc = self._proc
+            if proc is None or proc.stdin is None or proc.stdout is None:
+                return None
+            result_box: list[str] = []
+            err_box: list[Exception] = []
+
+            def _io():
+                try:
+                    proc.stdin.write(str(png_path) + "\n")
+                    proc.stdin.flush()
+                    result_box.append(proc.stdout.readline())
+                except Exception as exc:
+                    err_box.append(exc)
+
+            t = threading.Thread(target=_io, name="ZeroOCRIO", daemon=True)
+            t.start()
+            t.join(timeout=timeout_s)
+            if t.is_alive() or err_box or not result_box:
+                self.stop()
+                return None
+            raw = result_box[0].strip()
+            if not raw:
+                return []
+            try:
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    return [data]
+                return data if isinstance(data, list) else []
+            except Exception:
+                return []
+
+    def stop(self) -> None:
+        if self._proc is not None:
+            try:
+                if self._proc.poll() is None and self._proc.stdin is not None:
+                    self._proc.stdin.write("__QUIT__\n")
+                    self._proc.stdin.flush()
+            except Exception:
+                pass
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+            self._proc = None
+        if self._script_path is not None:
+            try:
+                self._script_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            self._script_path = None
+
+
+_OCR_WORKER = _PersistentOCRWorker()
+atexit.register(_OCR_WORKER.stop)
+
+
+def shutdown_ocr_worker() -> None:
+    _OCR_WORKER.stop()
 
 
 def ocr_image_lines(
@@ -199,11 +465,7 @@ def ocr_image_lines(
     timeout_s: float = 8.0,
     use_cache: bool = True,
 ) -> list[dict[str, Any]]:
-    """Run offline Windows.Media.Ocr on image bytes.
-
-    Returns list of dicts: {text, x1, y1, x2, y2, words: [{t,x1,y1,x2,y2}]}
-    in image pixel coordinates.
-    """
+    """Run offline Windows.Media.Ocr via persistent worker (with hash cache)."""
     global _OCR_CACHE_HASH, _OCR_CACHE_ITEMS
     if os.name != "nt" or not image_bytes:
         return []
@@ -215,41 +477,13 @@ def ocr_image_lines(
                 return list(_OCR_CACHE_ITEMS)
 
     tmp_img: Optional[Path] = None
-    tmp_ps1: Optional[Path] = None
     try:
         img = Image.open(BytesIO(image_bytes)).convert("RGB")
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
             tmp_img = Path(f.name)
         img.save(tmp_img, format="PNG")
-
-        with tempfile.NamedTemporaryFile(suffix=".ps1", delete=False, mode="w", encoding="utf-8") as f:
-            tmp_ps1 = Path(f.name)
-            f.write(_PS_OCR_SCRIPT)
-
-        proc = subprocess.run(
-            [
-                "powershell",
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(tmp_ps1),
-                "-ImgPath",
-                str(tmp_img),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
-        raw = (proc.stdout or "").strip()
-        if not raw or proc.returncode != 0:
-            return []
-        data = json.loads(raw)
-        if isinstance(data, dict):
-            data = [data]
-        if not isinstance(data, list):
+        data = _OCR_WORKER.recognize(tmp_img, timeout_s=timeout_s)
+        if data is None:
             return []
         with _OCR_CACHE_LOCK:
             _OCR_CACHE_HASH = digest
@@ -258,12 +492,36 @@ def ocr_image_lines(
     except Exception:
         return []
     finally:
-        for p in (tmp_img, tmp_ps1):
-            if p is not None:
-                try:
-                    p.unlink(missing_ok=True)
-                except Exception:
-                    pass
+        if tmp_img is not None:
+            try:
+                tmp_img.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+def redact_visible_secrets_from_jpeg(jpeg_bytes: bytes) -> tuple[bytes, int]:
+    """Mask visible API keys/tokens detected by offline OCR before sending a screenshot to cloud AI."""
+    if not jpeg_bytes:
+        return jpeg_bytes, 0
+    lines = ocr_image_lines(jpeg_bytes, timeout_s=5.0)
+    rects: list[tuple[int, int, int, int]] = []
+    for ln in lines:
+        for w in ln.get("words") or []:
+            wt = str(w.get("t") or "")
+            if _SECRET_PATTERNS.search(wt):
+                rects.append((int(w["x1"]), int(w["y1"]), int(w["x2"]), int(w["y2"])))
+    if not rects:
+        return jpeg_bytes, 0
+    try:
+        img = Image.open(BytesIO(jpeg_bytes)).convert("RGB")
+        draw = ImageDraw.Draw(img)
+        for x1, y1, x2, y2 in rects:
+            draw.rectangle([max(0, x1 - 4), max(0, y1 - 2), x2 + 4, y2 + 2], fill=(0, 0, 0))
+        buf = BytesIO()
+        img.save(buf, format="JPEG", quality=80)
+        return buf.getvalue(), len(rects)
+    except Exception:
+        return jpeg_bytes, 0
 
 
 def ocr_frame_to_elements(
@@ -309,7 +567,6 @@ def build_scene_map(
     collected: list[SceneElement] = []
     next_id = 1
 
-    # 1. Active window UIA elements (content-prioritized)
     if frame is not None and active_hwnd:
         ax = uia.scan_window(
             active_hwnd,
@@ -334,7 +591,6 @@ def build_scene_map(
             )
             next_id += 1
 
-    # 2. Visible Desktop icons
     if include_desktop and hasattr(uia, "scan_desktop_icons"):
         for icon in uia.scan_desktop_icons():
             collected.append(
@@ -348,7 +604,6 @@ def build_scene_map(
             )
             next_id += 1
 
-    # 3. Windows taskbar buttons
     if include_taskbar and hasattr(uia, "scan_taskbar_targets"):
         for tb in uia.scan_taskbar_targets():
             collected.append(
@@ -362,7 +617,6 @@ def build_scene_map(
             )
             next_id += 1
 
-    # 4. Offline Windows OCR (for images, PDFs, canvases, terminals, remote desktops)
     if include_ocr and frame is not None:
         collected.extend(ocr_frame_to_elements(frame, include_words=False, start_id=next_id))
 

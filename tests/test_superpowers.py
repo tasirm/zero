@@ -48,12 +48,23 @@ def test_phone_remote_server_auth_and_stop():
 
         # Without token -> 403
         assert httpx.get("http://127.0.0.1:18778/", timeout=3).status_code == 403
-        # With token -> 200 mobile UI
-        assert httpx.get(url.replace(url.split("/")[2], "127.0.0.1:18778"), timeout=3).status_code == 200
-        # Send task with valid token
-        r = httpx.post(f"http://127.0.0.1:18778/api/task?t={srv.token}", json={"text": "mute"}, timeout=3)
+        # With query token -> 302 exchanges into HttpOnly cookie (strips token from URL!)
+        r_redir = httpx.get(f"http://127.0.0.1:18778/?t={srv.token}", timeout=3, follow_redirects=False)
+        assert r_redir.status_code == 302 and "HttpOnly" in r_redir.headers.get("Set-Cookie", "")
+        # Following redirect with cookie -> 200 mobile UI
+        assert httpx.get("http://127.0.0.1:18778/", cookies=r_redir.cookies, timeout=3).status_code == 200
+        # Send task with Bearer header
+        r = httpx.post(
+            "http://127.0.0.1:18778/api/task",
+            headers={"Authorization": f"Bearer {srv.token}"},
+            json={"text": "mute"},
+            timeout=3,
+        )
         assert r.status_code == 200 and r.json()["ok"] is True
         assert got == ["mute"]
+        # Live status endpoint works with cookie
+        r_st = httpx.get("http://127.0.0.1:18778/api/status", cookies=r_redir.cookies, timeout=3)
+        assert r_st.status_code == 200 and r_st.json()["ok"] is True
     finally:
         srv.stop()
 

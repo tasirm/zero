@@ -52,15 +52,14 @@ class GeminiLiveSession:
     def start(self, rotation_mode: str = "failover") -> tuple[bool, str]:
         if self._running:
             return True, "Live session already active"
-        key_id, key = key_pool.pick_key("gemini", mode=rotation_mode)
-        if not key:
-            key = get_key("gemini", mode=rotation_mode)
-            key_id = "env"
-        if not key:
+        from .credentials import get_keys
+
+        keys = get_keys("gemini", mode=rotation_mode)
+        if not keys:
             return False, "No Gemini API key saved for Live Mode."
         self._running = True
         self._thread = threading.Thread(
-            target=self._run_loop, args=(key_id or "env", key), name="IgrisGeminiLive", daemon=True
+            target=self._run_loop, args=(keys,), name="ZeroGeminiLive", daemon=True
         )
         self._thread.start()
         return True, "Starting Gemini Live session..."
@@ -91,14 +90,30 @@ class GeminiLiveSession:
         except Exception:
             pass
 
-    def _run_loop(self, key_id: str, api_key: str) -> None:
+    def _run_loop(self, keys: list[tuple[str, str, str]]) -> None:
         loop = asyncio.new_event_loop()
         self._loop = loop
         asyncio.set_event_loop(loop)
+        last_err = ""
         try:
-            loop.run_until_complete(self._session(key_id, api_key))
-        except Exception as exc:
-            self.on_state(False, f"Live error: {str(exc).replace(api_key, '[KEY]')[:120]}")
+            for key_id, _label, api_key in keys:
+                if not self._running:
+                    break
+                try:
+                    loop.run_until_complete(self._session(key_id, api_key))
+                    break
+                except Exception as exc:
+                    msg = str(exc).replace(api_key, "[KEY]")
+                    last_err = msg[:120]
+                    if "429" in msg or "quota" in msg.lower() or "exhausted" in msg.lower():
+                        if key_id != "env":
+                            key_pool.record_rate_limit("gemini", key_id, cooldown_s=90)
+                        continue
+                    break
+            if last_err and not self._running:
+                return
+            if last_err:
+                self.on_state(False, f"Live error: {last_err}")
         finally:
             self._running = False
             self._ws = None

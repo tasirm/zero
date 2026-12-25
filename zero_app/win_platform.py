@@ -193,6 +193,19 @@ def primary_screen_rect() -> tuple[int, int, int, int]:
     return 0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
 
 
+def virtual_screen_rect() -> tuple[int, int, int, int]:
+    """Return full multi-monitor virtual desktop (left, top, width, height) including negative offsets."""
+    if sys.platform != "win32":
+        return primary_screen_rect()
+    left = int(user32.GetSystemMetrics(76))
+    top = int(user32.GetSystemMetrics(77))
+    width = int(user32.GetSystemMetrics(78))
+    height = int(user32.GetSystemMetrics(79))
+    if width <= 0 or height <= 0:
+        return primary_screen_rect()
+    return (left, top, width, height)
+
+
 def cursor_pos() -> tuple[int, int]:
     pt = wt.POINT()
     user32.GetCursorPos(ctypes.byref(pt))

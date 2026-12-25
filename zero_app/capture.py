@@ -11,12 +11,14 @@ from typing import Optional
 import mss  # type: ignore
 from PIL import Image
 
+from .verifier import compute_thumb, perceptual_diff
 from .win_platform import (
     blackout_rects,
     find_target_windows,
     list_visible_windows,
     password_manager_rects,
     primary_screen_rect,
+    virtual_screen_rect,
 )
 
 
@@ -63,7 +65,7 @@ class ScreenCapturer:
     """Fast, low-RAM screen capturer with reused mss handle (#4), Private Mode & pw-manager blackout."""
 
     def __init__(self) -> None:
-        self._last_hash = ""
+        self._last_thumb = b""
         self._last_sent = 0.0
         self.last_frame: Optional[CapturedFrame] = None
         self.last_grab_ms: float = 0.0
@@ -77,7 +79,8 @@ class ScreenCapturer:
             self._sct_local = threading.local()
         sct = getattr(self._sct_local, "sct", None)
         if sct is None:
-            sct = mss.mss()
+            mss_cls = getattr(mss, "MSS", mss.mss)
+            sct = mss_cls()
             self._sct_local.sct = sct
         return sct
 
@@ -111,6 +114,8 @@ class ScreenCapturer:
             target_pid = tw.pid
             target_title = tw.title
             target_exe = tw.exe
+        elif capture_scope == "virtual":
+            origin_x, origin_y, phys_w, phys_h = virtual_screen_rect()
         else:
             origin_x, origin_y, phys_w, phys_h = primary_screen_rect()
 
@@ -142,19 +147,19 @@ class ScreenCapturer:
             img = img.resize((max_width, new_h), Image.Resampling.BILINEAR)
             w, h = img.size
 
-        # Fast perceptual change detection on a tiny thumbnail
-        thumb = img.resize((64, 36), Image.Resampling.NEAREST).tobytes()
-        digest = hashlib.md5(thumb).hexdigest()
-        changed = digest != self._last_hash
+        # Perceptual MAD change detection (ignores ticking clock & tiny cursor blinks!)
+        thumb = compute_thumb(img, size=(64, 36), mask_clock=(capture_scope != "app"))
+        changed = (not self._last_thumb) or (perceptual_diff(self._last_thumb, thumb) >= 1.5)
         # Always send a heartbeat frame every 5s even if unchanged
         if not changed and not force_send and (now - self._last_sent) < 5.0:
             return None
 
+        # Adaptive JPEG quality: keep sharp detail for dense text while saving tokens otherwise
         buf = BytesIO()
         img.save(buf, format="JPEG", quality=max(40, min(92, jpeg_quality)), optimize=True)
         jpeg = buf.getvalue()
 
-        self._last_hash = digest
+        self._last_thumb = thumb
         self._last_sent = now
         frame = CapturedFrame(
             jpeg=jpeg,

@@ -32,7 +32,7 @@ def _dpapi_protect(data: bytes) -> bytes:
     blob_out = _DATA_BLOB()
     crypt32 = ctypes.windll.crypt32
     if not crypt32.CryptProtectData(
-        ctypes.byref(blob_in), "IgrisKey", None, None, None, 0, ctypes.byref(blob_out)
+        ctypes.byref(blob_in), "ZeroKey", None, None, None, 0, ctypes.byref(blob_out)
     ):
         raise OSError("CryptProtectData failed")
     try:
@@ -126,6 +126,11 @@ def _delete_raw_secret(name: str) -> None:
 # Singleton Multi-Key Pool
 key_pool = KeyPool()
 _migrated = False
+_key_exists_cache: dict[str, tuple[float, bool]] = {}
+
+
+def _invalidate_key_cache() -> None:
+    _key_exists_cache.clear()
 
 
 def _ensure_migrated() -> None:
@@ -181,8 +186,11 @@ def set_key(vendor: str, secret: str, label: str = "") -> str:
         return "deleted"
     if v in POOL_VENDORS:
         _, backend = key_pool.add_key(v, secret, label=label)
+        _invalidate_key_cache()
         return backend
-    return _set_raw_secret(v, secret)
+    res = _set_raw_secret(v, secret)
+    _invalidate_key_cache()
+    return res
 
 
 def delete_key(vendor: str) -> None:
@@ -191,13 +199,24 @@ def delete_key(vendor: str) -> None:
     if v in POOL_VENDORS:
         for entry in list(key_pool.list_entries(v)):
             key_pool.remove_key(v, entry["id"])
+    _invalidate_key_cache()
 
 
 def has_key(vendor: str) -> bool:
+    import time as _t
+
     v = vendor.strip().lower()
     if v in ("fake", "ollama", "lmstudio", "vllm", "local"):
         return True
-    return bool(get_key(v))
+    if v in POOL_VENDORS and key_pool.count(v) > 0:
+        return True
+    now = _t.monotonic()
+    cached = _key_exists_cache.get(v)
+    if cached and (now - cached[0]) < 30.0:
+        return cached[1]
+    present = bool(get_key(v))
+    _key_exists_cache[v] = (now, present)
+    return present
 
 
 def key_status_map() -> dict[str, bool]:

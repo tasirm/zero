@@ -907,6 +907,53 @@ class ZeroController:
             append_history({"mode": self.cfg.mode, "line": f"Opened {target_url}", "text": text, "latency_ms": lat_ms, "source": "local-url", "status": "ok"})
             return
 
+        # 0.8976) DIRECT BARE URL ("facebook.com", "github.com/tasirm/zero") — 0 API!
+        if intent and intent.kind == "open_url" and self.cfg.mode in ("drive", "background"):
+            import webbrowser
+
+            target_url = str(intent.args.get("url") or "").strip()
+            t0 = time.monotonic()
+            webbrowser.open_new_tab(target_url)
+            lat_ms = (time.monotonic() - t0) * 1000.0
+            self.popover.set_task_title(text)
+            self.popover.add_step(f"⚡ Opened {target_url}  ({lat_ms:.0f} ms · 0 API)", "#34C77B")
+            self.quota.record_request(self._active_provider, instant=True)
+            self._refresh_quota_ui()
+            append_history({"mode": self.cfg.mode, "line": f"Opened {target_url}", "text": text, "latency_ms": lat_ms, "source": "local-url", "status": "ok"})
+            return
+
+        # 0.8976b) FAST LOCAL WINDOW MINIMIZE / MAXIMIZE / RESTORE — 0 API (<15 ms)!
+        if intent and intent.kind == "window_state" and self.cfg.mode in ("drive", "background"):
+            from .win_platform import set_window_state
+
+            t0 = time.monotonic()
+            w_state = str(intent.args.get("state") or "minimize")
+            w_target = str(intent.args.get("target") or "").strip()
+            hwnd_w = 0
+            label_w = ""
+            if w_target:
+                hits_ws = find_target_windows(w_target)
+                if hits_ws:
+                    hwnd_w = hits_ws[0].hwnd
+                    label_w = hits_ws[0].exe.removesuffix(".exe") or hits_ws[0].title[:28]
+            else:
+                fg_ws = frontmost_window()
+                if fg_ws and fg_ws.pid != os.getpid():
+                    hwnd_w = fg_ws.hwnd
+                    label_w = fg_ws.exe.removesuffix(".exe") or fg_ws.title[:28]
+                elif self._last_user_hwnd:
+                    hwnd_w = self._last_user_hwnd
+                    label_w = "active window"
+            if hwnd_w and set_window_state(hwnd_w, w_state):
+                lat_ms = (time.monotonic() - t0) * 1000.0
+                verb_done = {"minimize": "Minimized", "maximize": "Maximized", "restore": "Restored"}.get(w_state, w_state.title())
+                self.popover.set_task_title(text)
+                self.popover.add_step(f"⚡ {verb_done} {label_w}  ({lat_ms:.0f} ms · 0 API)", "#34C77B")
+                self.quota.record_request(self._active_provider, instant=True)
+                self._refresh_quota_ui()
+                append_history({"mode": self.cfg.mode, "line": f"{w_state} {label_w}", "text": text, "latency_ms": lat_ms, "source": "local-window", "status": "ok"})
+                return
+
         # 0.8977) FAST LOCAL WINDOW CLOSE ("close recycle bin", "close chrome", "close window") — 0 API!
         if intent and intent.kind == "close_window" and self.cfg.mode in ("drive", "background"):
             import ctypes

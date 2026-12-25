@@ -58,8 +58,8 @@ const SCENARIOS = {
     ring: [155, 152],
     glow: "",
     answer: "Extracted visible screen text (password managers blacked out) and copied to clipboard.",
-    caption: "OCR via gemini-3.5-flash-lite",
-    lat: "640 ms · Free pool",
+    caption: "OCR via gemini-3.1-flash-lite",
+    lat: "807 ms · Free pool",
     showArrow: true,
     note: "Copied: Error E402 — retry ready.",
   },
@@ -194,7 +194,9 @@ python -m venv .venv
   }
 }`,
   test: `.\\.venv\\Scripts\\python.exe -m pytest -v
-.\\.venv\\Scripts\\python.exe scripts\\bench_grounding.py`,
+.\\.venv\\Scripts\\python.exe scripts\\bench_grounding.py
+.\\.venv\\Scripts\\python.exe scripts\\bench_speed.py
+.\\.venv\\Scripts\\python.exe scripts\\bench_compare.py`,
 };
 const codeBlock = document.getElementById("codeBlock");
 document.querySelectorAll(".ctab").forEach((tab) => {

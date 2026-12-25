@@ -162,7 +162,7 @@ def call_vision_provider(
             return "", scrub_secret(f"Ollama error: {exc}"), 0
 
     if vendor == "gemini":
-        model_name = model or "gemini-3.5-flash-lite"
+        model_name = model or "gemini-3.1-flash-lite"
         keys = get_keys("gemini", mode=cfg.key_rotation_mode)
         if not keys:
             return "", "No Gemini API key configured. Add one in Settings → API Keys.", 401

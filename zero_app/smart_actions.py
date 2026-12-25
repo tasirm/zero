@@ -240,7 +240,7 @@ def pick_model_profile(text: str) -> str:
 def ai_text_with_fallback(prompt: str, max_tokens: int = 260, rotation_mode: str = "failover", profile: str = "fast") -> tuple[str, str]:
     """Call across multi-key pools with Dual-Profile Routing (#3 & #15)."""
     gemini_models = (
-        ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest")
+        ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-flash-lite-latest")
     )
     # 1. Google Gemini multi-key pool
     for key_id, key_label, g_key in get_keys("gemini", mode=rotation_mode):
@@ -366,7 +366,7 @@ def ai_vision_with_fallback(prompt: str, max_tokens: int = 400, rotation_mode: s
 
     # 1. Gemini multi-key pool
     for key_id, key_label, g_key in get_keys("gemini", mode=rotation_mode):
-        for model in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"):
+        for model in ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-flash-lite-latest"):
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             try:
                 r = _AI_CLIENT.post(

@@ -222,6 +222,30 @@ def parse_local_intent(raw_text: str) -> Optional[LocalIntent]:
         if ct and "tab" not in ct and not ct.startswith(("heavy ", "all ", "number ")):
             return LocalIntent("close_window", {"target": ct})
 
+    # Bare URL / domain input (e.g. "facebook.com", "github.com/tasirm/zero", "https://example.com")
+    m_bare = re.match(
+        r"^(?:https?://)?([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|dev|ai|app|in|co|edu|gov|tv|me|gg|xyz|info|tech|cloud|site|online)(?:/\S*)?)$",
+        text.strip(),
+        re.I,
+    )
+    if m_bare:
+        raw_u = text.strip()
+        target_u = raw_u if raw_u.lower().startswith(("http://", "https://")) else f"https://{raw_u}"
+        return LocalIntent("open_url", {"url": target_u})
+
+    # Fast local window minimize / maximize / restore (supports "Can you minimize anti-gravity?", "maximize anti gravity")
+    m_ws = re.match(
+        r"^(?:(?:can|could|would)\s+you\s+|please\s+|zara\s+|bhai\s+)?(minimize|minimise|maximize|maximise|restore|unminimize)\s+(?:the\s+|my\s+)?(.+?)(?:\s+window|\s+app)?$",
+        low,
+    )
+    if m_ws:
+        v_raw = m_ws.group(1)
+        t_raw = m_ws.group(2).strip()
+        if t_raw not in ("all", "all apps", "all windows", "everything", "windows") and " and " not in t_raw:
+            state = "minimize" if v_raw.startswith("minim") else ("maximize" if v_raw.startswith("maxim") else "restore")
+            tgt = "" if t_raw in ("window", "this window", "active window", "current window", "this", "it", "app", "this app") else t_raw
+            return LocalIntent("window_state", {"state": state, "target": tgt})
+
     # Fast dialog confirmation clicks (only fires in app.py if a real popup/dialog button exists!)
     if low in ("yes", "ok", "okay", "confirm", "cancel", "no", "don't save", "dont save", "continue", "retry", "discard"):
         btn = "Don't Save" if low in ("don't save", "dont save") else ("OK" if low in ("ok", "okay") else low.title())

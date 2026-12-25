@@ -32,8 +32,8 @@
         "codeRepository": "https://github.com/tasirm/zero",
         "applicationCategory": "UtilitiesApplication",
         "operatingSystem": "Windows 11, Windows 10",
-        "softwareVersion": "1.1.0",
-        "description": "Free open-source autonomous voice and screen AI agent for Windows 11 — an affordable $0 alternative to OpenAI Skydive and DeskDive with 117 ms offline Windows OCR, interactive Screen Map overlay, 0.36 px mean grounding accuracy, OCR secret redaction, prompt-injection guard, cross-provider failover, and Hinglish understanding.",
+        "softwareVersion": "1.4.0",
+        "description": "Free open-source autonomous voice and screen AI agent for Windows 11 — an affordable $0 alternative to OpenAI Skydive and DeskDive with a warm C# BFS UIA daemon (13.3x throughput), 18 us aim() click-snap, 0.8s Gemini 3.1 Flash-Lite Vision, 51 ms prewarmed WinRT OCR, minimize-all desktop icon lookup, 1.6 ms offline SQLite FTS5 RAG, custom local LLM/ASR URLs, and Hinglish support.",
         "author": {
           "@type": "Person",
           "name": "Tasir",
@@ -92,7 +92,7 @@
       <a class="brand" href="#top">
         <img src="assets/zero_icon.png" alt="Zero" class="brand-icon" />
         <span>Zero</span>
-        <span class="badge-ver">v1.1</span>
+        <span class="badge-ver">v1.4</span>
       </a>
       <nav class="nav-links">
         <a href="#how">How it works</a>
@@ -134,9 +134,9 @@
         </div>
         <div class="hero-stats">
           <div class="stat"><strong>$0</strong><span>Free-tier smart guard</span></div>
+          <div class="stat"><strong>0.8 s</strong><span>Gemini 3.1 Vision</span></div>
+          <div class="stat"><strong>51 ms</strong><span>Prewarmed WinRT OCR</span></div>
           <div class="stat"><strong>0.36 px</strong><span>Mean grounding error</span></div>
-          <div class="stat"><strong>117 ms</strong><span>Warm offline WinRT OCR</span></div>
-          <div class="stat"><strong>0x11</strong><span>HUD hidden from AI</span></div>
         </div>
       </div>
 
@@ -281,34 +281,34 @@
       </div>
       <div class="feature-grid">
         <article class="fcard">
-          <div class="ficon">🗺️</div>
-          <h3>Interactive Screen Map &amp; 117 ms OCR</h3>
-          <p>Press <code>Ctrl+Shift+M</code> to inspect every UIA, Desktop, Taskbar, and offline <code>Windows.Media.Ocr</code> box across all monitors — click any box to copy exact pixel assertions.</p>
-        </article>
-        <article class="fcard">
-          <div class="ficon">🎯</div>
-          <h3>0.36 px Grounding &amp; Zoom-3×</h3>
-          <p>Content-prioritized Set-of-Mark <code>#N</code> IDs, <code>0..1000</code> ruler grid, 3× zoom-crop refinement, popup-menu scanning, and safe Explorer-only auto-retry verification.</p>
-        </article>
-        <article class="fcard">
           <div class="ficon">⚡</div>
-          <h3>Zero-API Instant &amp; Explorer Shortcuts</h3>
-          <p>Open any app or drive, run “open terminal here”, “open in VS Code”, “copy folder path”, auto-scroll to locate folders, and follow up instantly with “open it”.</p>
+          <h3>Warm C# UIA &amp; 18 µs <code>aim()</code> Snap</h3>
+          <p>Compiled BFS <code>UIAutomationClient</code> daemon (<strong>13.3×</strong> throughput vs Python COM), <strong>84 ms</strong> desktop icon scan, <code>ctypes</code> hit-testing, and instant local click-snapping.</p>
+        </article>
+        <article class="fcard">
+          <div class="ficon">🗺️</div>
+          <h3>6-Layer Screen Map &amp; 51 ms OCR</h3>
+          <p>Press <code>Ctrl+Shift+M</code> to inspect Browser DOM (CDP), UIA, Desktop, Taskbar, pure-Pillow icon NCC, and prewarmed <code>Windows.Media.Ocr</code> (BMP) — plus <code>"show me numbers"</code> badges.</p>
+        </article>
+        <article class="fcard">
+          <div class="ficon">🚀</div>
+          <h3>Zero-API Instant &amp; Desktop Lookup</h3>
+          <p><strong>1.7 ms</strong> window close, <strong>85 ms</strong> new tab, bare URLs (<code>facebook.com</code>), <code>minimize/maximize</code> any app, and <code>"open Zero from desktop"</code> minimize-all + exact icon double-click.</p>
         </article>
         <article class="fcard">
           <div class="ficon">🎙️</div>
-          <h3>Hands-Free Voice + Barge-In</h3>
-          <p>Adaptive VAD always-listening mode with silence auto-send, natural Edge Neural TTS voices, live caption bubble, and mid-task voice interruption.</p>
+          <h3>Hinglish, Live WS &amp; Custom ASR</h3>
+          <p>Adaptive 0.42 s VAD, Hinglish tab control, fixed <strong>Gemini Live WebSocket</strong> (<code>645 ms</code> first chunk), Edge Neural TTS, or any custom Whisper-compatible ASR API for your language.</p>
         </article>
         <article class="fcard">
           <div class="ficon">🛡️</div>
-          <h3>OCR Secret Redaction &amp; Failover</h3>
-          <p>Redacts visible API keys before cloud upload, isolates OCR in untrusted <code>&lt;screen_data&gt;</code> tags, and fails over mid-task across Gemini, NVIDIA &amp; OpenRouter on 429.</p>
+          <h3>Hard Safety &amp; Offline RAG</h3>
+          <p>Intent negation guard, duplicate-action SHA-256 ledger, <code>SecureFocus</code> password block, Gmail recipient check, OCR secret/Luhn/PII redaction, and <strong>1.6 ms</strong> SQLite FTS5 notes search.</p>
         </article>
         <article class="fcard">
-          <div class="ficon">📱</div>
-          <h3>Mini-Dock, Standalone Engine &amp; Remote</h3>
-          <p>100% standalone native REST engine, draggable Mini-Dock, tiling/workspaces, and hardened token-protected phone remote with Emergency Stop.</p>
+          <div class="ficon">🔌</div>
+          <h3>Custom Local LLMs &amp; MCP Server</h3>
+          <p>Bring Ollama, LM Studio, vLLM, or any OpenAI-compatible API — plus <code>zero_mcp</code> stdio JSON-RPC (with <code>zero_rag_search</code>), Mini-Dock, workspaces, and token-gated phone remote.</p>
         </article>
       </div>
     </section>
@@ -359,13 +359,14 @@
           </thead>
           <tbody>
             <tr><td><strong>Monthly Cost</strong></td><td class="col-zero"><strong>$0</strong> (free-tier + zero-API)</td><td>$100 – $500/mo (Pro/Business)</td><td>$0 software + API / Ollama</td></tr>
-            <tr><td><strong>Model Choice</strong></td><td class="col-zero">Any (Gemini, Nemotron, OpenRouter, Ollama)</td><td>OpenAI only (GPT-6.1 Terra)</td><td>DeepSeek, Gemini Live, Ollama</td></tr>
+            <tr><td><strong>Model Choice</strong></td><td class="col-zero">Any (Gemini 3.1 / Live, Nemotron, OpenRouter, Ollama, LM Studio, custom API)</td><td>OpenAI only (GPT-6.1 Terra)</td><td>DeepSeek, Gemini Live, Ollama</td></tr>
             <tr><td><strong>Multi-Key Pool</strong></td><td class="col-zero"><strong>Yes</strong> (Failover + Round-Robin)</td><td>No</td><td>No</td></tr>
-            <tr><td><strong>Hinglish &amp; Indian English</strong></td><td class="col-zero"><strong>Yes</strong> (<code>en-IN</code> + instant commands)</td><td>English-focused</td><td>No</td></tr>
-            <tr><td><strong>Pointer Calibration</strong></td><td class="col-zero"><strong>0–1 px UIA</strong> + Test Crosshair</td><td>Built-in</td><td>Standard</td></tr>
+            <tr><td><strong>Hinglish &amp; Custom ASR</strong></td><td class="col-zero"><strong>Yes</strong> (<code>en-IN</code> + Hinglish tabs + Whisper URL)</td><td>English-focused</td><td>No</td></tr>
+            <tr><td><strong>Perception &amp; Grounding</strong></td><td class="col-zero"><strong>C# BFS UIA + 18 µs <code>aim()</code></strong> + 0.36 px</td><td>Built-in</td><td>Standard</td></tr>
+            <tr><td><strong>Offline Desktop RAG</strong></td><td class="col-zero"><strong>Yes</strong> (SQLite FTS5 · 1.6 ms)</td><td>Cloud search</td><td>No</td></tr>
             <tr><td><strong>HUD Excluded From Capture</strong></td><td class="col-zero">Yes (<code>WDA_EXCLUDEFROMCAPTURE</code>)</td><td>Yes</td><td>Yes</td></tr>
-            <tr><td><strong>Zero-API Windows Actions</strong></td><td class="col-zero"><strong>Full suite</strong> (UIA, media, tiling, files)</td><td>No</td><td>Minimal</td></tr>
-            <tr><td><strong>MCP Server</strong></td><td class="col-zero">Yes (<code>zero_mcp</code> + Screen Map &amp; OCR)</td><td>No</td><td>Yes (<code>deskdive mcp</code>)</td></tr>
+            <tr><td><strong>Zero-API Windows Actions</strong></td><td class="col-zero"><strong>Full suite</strong> (1.7 ms close, 85 ms tab, desktop icons, URLs)</td><td>No</td><td>Minimal</td></tr>
+            <tr><td><strong>MCP Server</strong></td><td class="col-zero">Yes (<code>zero_mcp</code> + Screen Map, OCR &amp; RAG)</td><td>No</td><td>Yes (<code>deskdive mcp</code>)</td></tr>
             <tr><td><strong>Binary Size / Stack</strong></td><td class="col-zero">Python + PySide6 (~100 MB venv)</td><td>ChatGPT desktop app</td><td><strong>~15 MB Rust binary</strong></td></tr>
             <tr><td><strong>Platforms</strong></td><td class="col-zero">Windows 11 / 10</td><td>macOS &amp; Windows</td><td>Linux, macOS, Windows</td></tr>
           </tbody>

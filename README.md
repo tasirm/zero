@@ -1,29 +1,48 @@
 # Zero Desktop AI — Free OpenAI Skydive Alternative for Windows 11
 
 [![Website](https://img.shields.io/badge/Live%20Site-askzero.vercel.app-38bdf8?style=flat-square)](https://askzero.vercel.app)
-[![GitHub](https://img.shields.io/badge/GitHub-%40tasirm-6366f1?style=flat-square&logo=github)](https://github.com/tasirm)
+[![GitHub](https://img.shields.io/badge/GitHub-%40tasirm-6366f1?style=flat-square&logo=github)](https://github.com/tasirm/zero)
+[![Version](https://img.shields.io/badge/Version-v1.4.0-34d399?style=flat-square)](https://github.com/tasirm/zero)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%2F%2010-0078D4?style=flat-square)](#quick-start)
-[![Cost](https://img.shields.io/badge/Cost-%240%20Free%20Tier-34d399?style=flat-square)](#multi-key-free-pools)
-[![Tests](https://img.shields.io/badge/Tests-Passing-34d399?style=flat-square)](#running-tests)
+[![Cost](https://img.shields.io/badge/Cost-%240%20Free%20Tier-34d399?style=flat-square)](#key-features)
 
-**Zero** is a fast, open-source autonomous **AI voice & screen desktop agent for Windows 11 & 10** — built as a **$0 free-tier alternative to OpenAI Skydive** and a Windows-first alternative to **DeskDive**.
+**Zero v1.4.0** is a fast, open-source autonomous **AI voice & screen desktop agent for Windows 11 & 10** — built as a **$0 free-tier alternative to OpenAI Skydive** and a Windows-first alternative to **DeskDive**.
 
 Crafted by **Tasir** ([@tasirm](https://github.com/tasirm)) · Live site: **[https://askzero.vercel.app](https://askzero.vercel.app)**
 
-> *100% standalone native Python multi-provider engine — Gemini, NVIDIA Nemotron, OpenRouter, and Ollama.*
+> *Standalone native Python engine with a warm compiled C# UIAutomationClient daemon — supports Gemini 3.1 Flash-Lite (`~0.8 s` Vision), Gemini Live WebSocket, NVIDIA Nemotron, OpenRouter, Ollama, LM Studio, and any custom OpenAI-compatible LLM or ASR API.*
+
+---
+
+## Real Measured Benchmarks (`v1.4.0`, Windows 11 PC)
+
+| Stage / Command | Latency | Notes |
+| --- | ---: | --- |
+| **Close Chrome (`WM_CLOSE`)** | **`1.7–3.4 ms`** | 0-API local window control |
+| **Open new tab (`Ctrl+T`)** | **`85 ms`** | 0-API local routing (`new_tab`) |
+| **Bare URL / domain (`facebook.com`)** | **`~50–100 ms`** | 0-API local launch (`open_url` / `search_domain`) |
+| **Minimize / maximize `<app>`** | **`<15 ms`** | 0-API `SW_MINIMIZE` / `SW_MAXIMIZE` (hyphen/space fuzzy) |
+| **Minimize all + Desktop icon open** | **`715 ms`** | C# `SysListView32` scan (`84 ms` / 45 icons) + double-click |
+| **Warm C# BFS UIA scan** | **`334 ms` (`49 el`)** | `13.3×` throughput vs Python COM (`2 el`) |
+| **Local `aim()` click-snap** | **`18–74 µs`** | Replaces extra zoom-crop HTTP round-trips |
+| **Warm offline WinRT OCR (`BMP`)** | **`51 ms`** | Prewarmed on startup · `0.0 ms` when UIA covers window |
+| **Local SQLite FTS5 RAG query** | **`1.6 ms`** | Offline notes/PDF search with citation cards |
+| **Gemini 3.1 Flash-Lite Vision (`896px q=55`)** | **`~807 ms`** | `4.9×` faster than `gemini-3.5-flash-lite` (`3.98 s`) |
+| **Gemini Live WebSocket (`native-audio`)** | **`496 ms` setup / `645 ms` 1st chunk** | Persistent bidi WS with `outputAudioTranscription` |
+| **Coordinate round-trip accuracy** | **`0.36 px` mean / `1.14 px` max** | Multi-monitor + mixed-DPI verified |
 
 ---
 
 ## Key Features
 
-- **$0 Free-Tier Multi-Key Pools & Cross-Provider Failover** — Rotate encrypted API keys across **Google Gemini**, **NVIDIA Nemotron (NIM)**, and **OpenRouter** with automatic `429` cooldown failover, round-robin balancing, and seamless mid-task fallback to your secondary provider.
-- **Unified Multi-Layer Screen Perception** — Fuses **content-prioritized Windows UI Automation** (depth 12, finds folders/files inside File Explorer ahead of window chrome), **Desktop icon scanning**, **taskbar detection**, **Explorer directory awareness**, and a **persistent offline `Windows.Media.Ocr` worker** (~8× faster than spawning PowerShell).
-- **Pixel-Level Visual Grounding** — Set-of-Mark (`#N`) bounding boxes with label collision avoidance, `0..1000` normalized ruler grid, **2-pass `3×` zoom-crop refinement**, active popup/context-menu scanning, perceptual MAD before/after verification with **Explorer/Desktop-safe `click → double` retry**, and exact `(sx, sy)` pixel telemetry + per-stage latency tooltips in History.
-- **Interactive `Map` Overlay & Follow-Up Memory** — Press **`Ctrl+Shift+M`** (or click **`Map`** / say `"inspect screen"`) across single or multi-monitor setups to inspect every UIA/Desktop/Taskbar/OCR box and copy its pixel assertion. Say `"where is Projects"` → **`"open it"`** (auto-expires after 60s or window switch) for instant 0-API action. Zero-API Explorer shortcuts: `"open terminal here"`, `"open in VS Code"`, `"copy folder path"`.
-- **Semantic Screen Inventory (0-API)** — Ask `"what is on my screen"`, `"list files"`, or `"list options"` for a clean breakdown of visible files/folders/drives, tabs/menus, buttons, Desktop icons, taskbar apps, and OCR text.
-- **Hinglish & Indian English Voice + Adaptive VAD** — Continuous local VAD with rolling ambient noise-floor calibration, `0.70s` silence cutoff, local silence trimming, warm keep-alive TLS pool (only when Gemini STT is enabled), and Edge Neural TTS voices.
-- **Security & Privacy by Design** — `WDA_EXCLUDEFROMCAPTURE` hides Zero's HUD, password managers are blacked out, **offline OCR automatically masks visible API keys** (`AIza...`, `sk-...`, `nvapi-...`, `ghp_...`) before cloud upload, screen text is isolated inside `<screen_data trust="untrusted">` delimiters against prompt injection, and the optional Phone Remote uses one-time token → `HttpOnly SameSite=Strict` cookie exchange + rate limiting.
-- **MCP Server Included** — Connect Zero safely to Claude Code, Cursor, or Codex via stdio JSON-RPC (`python -m zero_app.zero_mcp`, or legacy alias `zero_app.igris_mcp`).
+- **$0 Free-Tier Multi-Key Pools & Custom Local APIs** — Rotate encrypted keys across **Google Gemini** (`gemini-3.1-flash-lite` default + `thinkingLevel: "MINIMAL"`), **NVIDIA Nemotron (NIM)**, and **OpenRouter** with automatic `429` failover — or connect **Ollama**, **LM Studio**, **vLLM**, or any **custom OpenAI-compatible LLM / Whisper-compatible ASR URL** (for any language).
+- **Warm C# BFS UIA Daemon + Local `aim()` Click-Snap** — Compiled .NET `UIAutomationClient` with `CacheRequest` scans browser tabs/toolbars first (BFS) and enumerates Desktop icons in **`84 ms`**. `aim()` snaps clicks to exact control centers in **`18–74 µs`** (with `ctypes` `WindowFromPoint` hit-testing in `86 µs`).
+- **Desktop Minimize-All & Zero-API Instant Actions** — `"open Zero from desktop"` minimizes all apps cleanly (`Shell.Application().MinimizeAll()`), locates the exact Desktop icon (`SysListView32` + OCR fallback), and double-clicks it. Also supports bare URLs (`facebook.com`), `"search github.com for fastapi"`, `"minimize anti-gravity"`, `"close chrome"`, `"show me numbers"` numbered badges, Hinglish browser tab control, dialog buttons (`yes`/`ok`/`cancel`), and Explorer shortcuts.
+- **6-Layer Screen Perception & Browser Precision** — Loopback Chromium **CDP DOM bridge** (with 30s closed-port negative cache), C# BFS UIA, Desktop icons, Taskbar, pure-Pillow **icon NCC matcher** (`6/6`), and prewarmed offline **`Windows.Media.Ocr` (`BMP`)**. Press **`Ctrl+Shift+M`** for the interactive Screen Map overlay or ask `"what is on my screen"`.
+- **Offline Desktop RAG (SQLite FTS5)** — Say `"index folder <path>"` and `"search my notes for ..."` to query local docs/notes in **`1.6 ms`** with citation cards — zero cloud uploads.
+- **Safety & Privacy Guardrails** — Intent negation parser, SHA-256 duplicate-action ledger, `SecureFocus` password-field typing block, local Gmail compose recipient verifier, `WDA_EXCLUDEFROMCAPTURE` HUD, password-manager blackout, OCR secret/Luhn/JWT/PII redaction, and `<screen_data trust="untrusted">` isolation.
+- **Hinglish & Indian English Voice + Gemini Live** — Adaptive VAD (`0.42 s` cutoff), streaming partial captions, fixed **Gemini Live WebSocket** (`outputAudioTranscription` + `sessionResumption` + `contextWindowCompression` + `NON_BLOCKING` tools), local `windows-local`/Whisper ASR, and Edge Neural TTS.
+- **MCP Server Included** — Connect Zero safely to Claude Code, Cursor, or Codex via stdio JSON-RPC (`python -m zero_app.zero_mcp`, including `zero_rag_search`; legacy alias `zero_app.igris_mcp` preserved).
 
 ---
 
@@ -45,8 +64,8 @@ python -m venv .venv
 ### Prerequisites
 - Windows 11 or Windows 10 (64-bit)
 - Python 3.11+
-- Zero external binaries required — runs natively with optional free API keys:
-  - [Google AI Studio (Gemini Flash-Lite)](https://aistudio.google.com/apikey)
+- Zero external binaries required — runs natively with optional free API keys (or local Ollama/LM Studio/Whisper endpoints):
+  - [Google AI Studio (Gemini 3.1 Flash-Lite)](https://aistudio.google.com/apikey)
   - [NVIDIA Build (Nemotron NIM)](https://build.nvidia.com)
   - [OpenRouter Free](https://openrouter.ai/keys)
 
@@ -67,11 +86,13 @@ python -m venv .venv
 
 ---
 
-## Running Tests & Pixel-Accuracy Benchmark
+## Running Tests & Benchmarks
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -v
 .\.venv\Scripts\python.exe scripts\bench_grounding.py
+.\.venv\Scripts\python.exe scripts\bench_speed.py
+.\.venv\Scripts\python.exe scripts\bench_compare.py
 ```
 
 ---
@@ -79,4 +100,4 @@ python -m venv .venv
 ## Author
 - **Creator:** Tasir — GitHub [@tasirm](https://github.com/tasirm)
 - **Website:** [https://askzero.vercel.app](https://askzero.vercel.app)
-- **Architecture:** 100% standalone native multi-provider AI engine (no external runtime required).
+- **Architecture:** Standalone native Python + warm C# UIAutomationClient multi-provider AI engine.

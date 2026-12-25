@@ -362,16 +362,50 @@ def frontmost_window() -> Optional[WindowInfo]:
     )
 
 
+_WIN_ALIASES: dict[str, str] = {
+    "vscode": "code",
+    "visualstudiocode": "code",
+    "chrome": "chrome",
+    "googlechrome": "chrome",
+    "edge": "msedge",
+    "microsoftedge": "msedge",
+    "fileexplorer": "explorer",
+    "files": "explorer",
+    "taskmanager": "taskmgr",
+}
+
+
 def find_target_windows(target_app: str) -> list[WindowInfo]:
-    needle = (target_app or "").strip().lower().removesuffix(".exe")
-    if not needle:
+    raw = (target_app or "").strip().lower().removesuffix(".exe")
+    if not raw:
         return []
+    compact = re.sub(r"[\s\-_]+", "", raw)
+    alias = _WIN_ALIASES.get(compact, compact)
     wins = list_visible_windows()
     matched = [
         w for w in wins
-        if w.exe.lower().removesuffix(".exe") == needle or needle in w.title.lower()
+        if (exe_c := re.sub(r"[\s\-_]+", "", w.exe.lower().removesuffix(".exe"))) in (compact, alias)
+        or raw in w.title.lower()
+        or (len(compact) >= 4 and compact in re.sub(r"[\s\-_]+", "", w.title.lower()))
     ]
     return matched
+
+
+def set_window_state(hwnd: int, state: str) -> bool:
+    """Minimize (SW_MINIMIZE=6), maximize (SW_MAXIMIZE=3), or restore (SW_RESTORE=9) a window instantly."""
+    if sys.platform != "win32" or user32 is None or not hwnd:
+        return False
+    cmd_map = {"minimize": 6, "maximize": 3, "restore": 9}
+    sw = cmd_map.get((state or "").lower())
+    if sw is None:
+        return False
+    try:
+        user32.ShowWindow(int(hwnd), sw)
+        if sw in (3, 9):
+            user32.SetForegroundWindow(int(hwnd))
+        return True
+    except Exception:
+        return False
 
 
 def password_manager_rects(windows: list[WindowInfo] | None = None) -> list[tuple[int, int, int, int]]:

@@ -320,7 +320,7 @@ def handle_rpc(msg: dict[str, Any]) -> dict[str, Any] | None:
             "result": {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "zero", "version": "1.3.0"},
+                "serverInfo": {"name": "zero", "version": "1.4.0"},
             },
         }
     if method == "tools/list":

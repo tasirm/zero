@@ -21,8 +21,8 @@ from .credentials import get_key, key_pool
 LIVE_WS_BASE = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 LIVE_MODELS = (
     "models/gemini-2.5-flash-native-audio-preview-12-2025",
-    "models/gemini-live-2.5-flash-preview",
-    "models/gemini-2.0-flash-exp",
+    "models/gemini-3.1-flash-live-preview",
+    "models/gemini-2.5-flash-native-audio-latest",
 )
 
 
@@ -124,10 +124,12 @@ class GeminiLiveSession:
             self._loop = None
 
     def build_setup_payload(self, resume_handle: str = "") -> dict:
-        """jiwa-style Gemini Live setup: sessionResumption + slidingWindow + 450ms VAD + NON_BLOCKING tool."""
+        """jiwa-style Gemini Live setup: AUDIO + outputAudioTranscription + sessionResumption + 450ms VAD."""
+        is_native_audio = "native-audio" in self.model.lower()
+        gen_cfg: dict = {"responseModalities": ["AUDIO"] if is_native_audio else ["TEXT"]}
         setup_cfg: dict = {
             "model": self.model,
-            "generationConfig": {"responseModalities": ["TEXT"]},
+            "generationConfig": gen_cfg,
             "systemInstruction": {
                 "parts": [{
                     "text": (
@@ -144,6 +146,8 @@ class GeminiLiveSession:
             "contextWindowCompression": {"slidingWindow": {}},
             "sessionResumption": {"handle": resume_handle} if resume_handle else {},
         }
+        if is_native_audio:
+            setup_cfg["outputAudioTranscription"] = {}
         if self.on_tool_calls is not None:
             from .providers import DESKTOP_TOOL_SCHEMA
 
@@ -216,6 +220,9 @@ class GeminiLiveSession:
                         fresh = await asyncio.to_thread(self.capturer.grab, "screen", "", 960, 68, True, True)
                         self.send_tool_response(resps, fresh.jpeg if fresh is not None else b"")
                     sc = data.get("serverContent") or {}
+                    out_tr = sc.get("outputTranscription") or {}
+                    if out_tr.get("text"):
+                        self.on_text(str(out_tr["text"]))
                     mt = sc.get("modelTurn") or {}
                     for part in mt.get("parts") or []:
                         txt = part.get("text")

@@ -227,3 +227,35 @@ def test_aim_precomputed_norm_and_early_exit():
     # Early-exit exact match under cursor
     res = aim_click(ctrls, ctrls[0].cx_norm, ctrls[0].cy_norm, target="Search", phys_w=1366, phys_h=768)
     assert res is not None and res["named"] is True and res["control"].name == "Search"
+
+
+def test_bare_url_window_state_and_gemini_live_native_audio():
+    from zero_app.capture import ScreenCapturer
+    from zero_app.gemini_live import GeminiLiveSession
+    from zero_app.win_platform import WindowInfo, find_target_windows
+
+    u1 = parse_local_intent("facebook.com")
+    assert u1 is not None and u1.kind == "open_url" and u1.args["url"] == "https://facebook.com"
+    u2 = parse_local_intent("github.com/tasirm/zero")
+    assert u2 is not None and u2.kind == "open_url" and u2.args["url"] == "https://github.com/tasirm/zero"
+    # Local filenames must NOT trigger open_url
+    assert parse_local_intent("notes.md") is None
+    assert parse_local_intent("report.pdf") is None
+
+    w1 = parse_local_intent("Can you minimize anti-gravity?")
+    assert w1 is not None and w1.kind == "window_state" and w1.args == {"state": "minimize", "target": "anti-gravity"}
+    w2 = parse_local_intent("maximize anti gravity")
+    assert w2 is not None and w2.kind == "window_state" and w2.args == {"state": "maximize", "target": "anti gravity"}
+    w3 = parse_local_intent("restore chrome")
+    assert w3 is not None and w3.kind == "window_state" and w3.args == {"state": "restore", "target": "chrome"}
+    assert parse_local_intent("minimize all") is None
+
+    fake_wins = [WindowInfo(hwnd=42, pid=99, exe="Antigravity.exe", title="Workspace", rect=(0, 0, 800, 600))]
+    with patch("zero_app.win_platform.list_visible_windows", return_value=fake_wins):
+        assert find_target_windows("anti-gravity")[0].hwnd == 42
+        assert find_target_windows("anti gravity")[0].hwnd == 42
+
+    sess = GeminiLiveSession(ScreenCapturer(), on_text=lambda t: None, on_state=lambda o, m: None)
+    payload = sess.build_setup_payload()
+    assert payload["setup"]["generationConfig"]["responseModalities"] == ["AUDIO"]
+    assert "outputAudioTranscription" in payload["setup"]

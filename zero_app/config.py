@@ -19,24 +19,24 @@ CALIBRATION_FILE = CONFIG_DIR / "calibration.json"
 # Curated model presets. "free": True means zero-cost tier exists.
 MODEL_PRESETS: list[dict[str, Any]] = [
     {
-        "id": "gemini:gemini-3.5-flash-lite",
-        "label": "Gemini 3.5 Flash-Lite (Free Tier · Fastest / Recommended)",
+        "id": "gemini:gemini-3.1-flash-lite",
+        "label": "Gemini 3.1 Flash-Lite (Free Tier · Fastest ~0.8s / Recommended)",
         "vendor": "gemini",
         "env_var": "GEMINI_API_KEY",
         "free": True,
         "rpm": 15,
         "rpd": 500,
-        "notes": "Verified HTTP 200 on your Google AI Studio free key.",
+        "notes": "Verified HTTP 200 · ~0.8s warm Vision (~4.9x faster than 3.5 Flash-Lite).",
     },
     {
-        "id": "gemini:gemini-3.1-flash-lite",
-        "label": "Gemini 3.1 Flash-Lite (Free Tier · Fast & Reliable)",
+        "id": "gemini:gemini-3.5-flash-lite",
+        "label": "Gemini 3.5 Flash-Lite (Free Tier · Newer / Backup)",
         "vendor": "gemini",
         "env_var": "GEMINI_API_KEY",
         "free": True,
         "rpm": 15,
         "rpd": 500,
-        "notes": "Verified HTTP 200. Great backup or primary model.",
+        "notes": "Verified HTTP 200 backup model (~3.9–5.5s on REST).",
     },
     {
         "id": "gemini:gemini-flash-lite-latest",
@@ -351,7 +351,7 @@ class AppConfig:
     def effective_stt_spec(self) -> str:
         """Select the active STT backend identifier."""
         if self.stt_backend == "gemini":
-            return "gemini:gemini-3.5-flash-lite"
+            return "gemini:gemini-3.1-flash-lite"
         return "whisper-local"
 
     def save(self, path: Path = CONFIG_FILE) -> None:

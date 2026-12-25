@@ -435,7 +435,7 @@ def transcribe_wav_gemini(
         }],
         "generationConfig": {"temperature": 0.0, "maxOutputTokens": 80},
     }
-    models = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest")
+    models = ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-flash-lite-latest")
     last_err = ""
     for key_id, key_label, key in pool_keys:
         key_rate_limited = False

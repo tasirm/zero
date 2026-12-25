@@ -1,9 +1,11 @@
 """Standalone native AI engine for Zero Desktop AI.
 
 Directly connects to Google Gemini, NVIDIA Nemotron (NIM), OpenRouter, Ollama,
-or Offline Demo mode — with encrypted multi-key pool rotation, HTTP 429 cooldown
-failover, UIA grounding, and direct CommandExecutor dispatch. No external binary
-or subprocess bridge required.
+or Offline Demo mode — with:
+- Set-of-Mark (#N) visual bounding boxes + 0..1000 ruler grid annotations
+- 2-pass 3x zoom-crop pixel-level refinement for unlabeled coordinate targets
+- Exact physical pixel telemetry (sx, sy, source) on every executed pointer action
+- Encrypted multi-key pool rotation and HTTP 429 cooldown failover
 """
 
 from __future__ import annotations
@@ -20,10 +22,16 @@ from typing import Any, Callable, Optional
 import httpx
 
 from .capture import CapturedFrame, ScreenCapturer
-from .command_exec import CommandExecutor
+from .command_exec import CommandExecutor, parse_command_line
 from .config import AppConfig, NVIDIA_NIM_BASE_URL, load_app_notes, split_provider
 from .credentials import get_key, get_keys, key_pool, scrub_secret
 from .uia_backend import UIABackend
+from .visual_grounding import (
+    annotate_frame_for_vlm,
+    crop_norm_to_frame,
+    make_zoom_crop,
+    norm_to_frame,
+)
 from .win_platform import frontmost_window
 
 _MAX_STEPS = 6
@@ -32,38 +40,51 @@ _SENSITIVE_ACTION_RE = re.compile(
     re.I,
 )
 
-_SYSTEM_PROMPT = """You are Zero, a concise Windows desktop automation agent.
-You receive the user's goal, the current mode, screen frame dimensions, and optional UI elements (#N).
+_SYSTEM_PROMPT = """You are Zero, a pixel-accurate Windows desktop automation agent.
+The screenshot you receive is annotated with:
+1. A 0..1000 normalized ruler grid along the edges (X=0..1000 left→right, Y=0..1000 top→bottom).
+2. Numbered Set-of-Mark boxes (#1, #2, ...) around interactive UI elements listed in UI_ELEMENTS.
+
 Respond with STRICT JSON ONLY (no markdown, no explanation outside JSON):
 {
   "say": "Optional short reply to the user (empty string if silent)",
+  "coord_space": "norm1000",
   "commands": ["line1", "line2"],
   "done": true
 }
 
 Allowed command lines:
-- click <x> <y> [left|right|middle] [x2]
-- double <x> <y>
-- move <x> <y>
-- scroll <x> <y> <dx> <dy>
-- drag <x1> <y1> <x2> <y2>
+- click #N / double #N / type #N "text"   (ALWAYS PREFER #N when a matching labeled box exists — 0 px error!)
+- click <nx> <ny> [left|right|middle] [x2]   (normalized 0..1000 coords read from the ruler grid)
+- double <nx> <ny>   (use for opening desktop icons or File Explorer drives/folders!)
+- move <nx> <ny>
+- scroll <nx> <ny> <dx> <dy>
+- drag <nx1> <ny1> <nx2> <ny2>
 - type "text to type"
 - press <combo>   (e.g. ctrl+l, enter, esc, alt+tab)
-- open <app or https://url>
-- point <x> <y> [label]
-- highlight <x> <y> <w> <h> [label]
-- circle <x> <y> <r> [label]
-- arrow <x1> <y1> <x2> <y2> [label]
+- open <app or D:\\ or folder>   (for drives ALWAYS use open D:\\ or double #N, NEVER Disk Cleanup!)
+- point <nx> <ny> [label]
+- highlight <nx> <ny> <nw> <nh> [label]
+- circle <nx> <ny> <nr> [label]
+- arrow <nx1> <ny1> <nx2> <ny2> [label]
 - answer <short text>
-- click #N / type #N "text"  (when a matching UI element #N is provided)
 - wait <ms>
 - done
 
 Rules:
-1. Coordinates are inside the provided frame dimensions [frame_w, frame_h].
-2. In "guide" mode, NEVER emit click/type/press/drag/scroll — only point, highlight, circle, arrow, answer, or say.
-3. Prefer 1-2 precise commands per step. Set "done": true once the goal is completed or answered.
-4. Keep "say" short and helpful. Never reveal API keys or secrets.
+1. STRONGLY prefer #N element IDs from UI_ELEMENTS / Set-of-Mark boxes over raw coordinates.
+2. When no #N box matches, read coordinates carefully from the 0..1000 ruler grid and set "coord_space": "norm1000".
+3. In "guide" mode, NEVER emit click/double/type/press/drag/scroll — only point, highlight, circle, arrow, answer, or say.
+4. Prefer 1-2 precise commands per step. Set "done": true once the goal is completed or answered.
+5. Keep "say" short and helpful. Never reveal API keys or secrets.
+"""
+
+_ZOOM_REFINE_PROMPT = """You are refining a pointer click to exact pixel precision.
+This is a 3x zoomed crop around the user's target with a local 0..1000 ruler grid (0=left/top, 1000=right/bottom).
+The amber ring marks the first-pass guess.
+Find the EXACT VISUAL CENTER of the target described below.
+Respond with STRICT JSON ONLY:
+{"nx": 500, "ny": 500}
 """
 
 
@@ -71,7 +92,7 @@ def parse_agent_reply(raw_text: str) -> dict[str, Any]:
     """Parse strict JSON (or fenced JSON) from a model reply safely."""
     text = (raw_text or "").strip()
     if not text:
-        return {"say": "", "commands": [], "done": True}
+        return {"say": "", "coord_space": "norm1000", "commands": [], "done": True}
 
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I | re.S).strip()
     match = re.search(r"\{.*\}", cleaned, flags=re.S)
@@ -79,17 +100,21 @@ def parse_agent_reply(raw_text: str) -> dict[str, Any]:
     try:
         obj = json.loads(candidate)
     except Exception:
-        return {"say": text[:280], "commands": [], "done": True}
+        return {"say": text[:280], "coord_space": "norm1000", "commands": [], "done": True}
 
     if not isinstance(obj, dict):
-        return {"say": str(obj)[:280], "commands": [], "done": True}
+        return {"say": str(obj)[:280], "coord_space": "norm1000", "commands": [], "done": True}
 
     cmds_raw = obj.get("commands") or []
     if isinstance(cmds_raw, str):
         cmds_raw = [cmds_raw]
     commands = [str(c).strip() for c in cmds_raw if str(c).strip()][:5]
+    coord_space = str(obj.get("coord_space") or "norm1000").strip().lower()
+    if coord_space not in ("norm1000", "frame"):
+        coord_space = "norm1000"
     return {
         "say": str(obj.get("say") or "").strip()[:400],
+        "coord_space": coord_space,
         "commands": commands,
         "done": bool(obj.get("done", True)),
     }
@@ -98,21 +123,19 @@ def parse_agent_reply(raw_text: str) -> dict[str, Any]:
 def _demo_reply(goal: str, frame: Optional[CapturedFrame], mode: str) -> dict[str, Any]:
     """Scripted offline response for fake:demo mode (zero network calls)."""
     low = (goal or "").strip().lower()
-    fw = frame.width if frame else 640
-    fh = frame.height if frame else 360
-    cx, cy = fw // 2, fh // 2
+    cx, cy = 500, 500
 
     if "scroll down" in low:
-        return {"say": "Scrolling down.", "commands": [f"scroll {cx} {cy} 0 -5"], "done": True}
+        return {"say": "Scrolling down.", "coord_space": "norm1000", "commands": [f"scroll {cx} {cy} 0 -5"], "done": True}
     if "scroll up" in low:
-        return {"say": "Scrolling up.", "commands": [f"scroll {cx} {cy} 0 5"], "done": True}
+        return {"say": "Scrolling up.", "coord_space": "norm1000", "commands": [f"scroll {cx} {cy} 0 5"], "done": True}
     if "click" in low:
         if mode == "guide":
-            return {"say": "Pointing at the center of the screen.", "commands": [f"point {cx} {cy} target"], "done": True}
-        return {"say": "Previewing click.", "commands": [f"click {cx} {cy}"], "done": True}
+            return {"say": "Pointing at the center of the screen.", "coord_space": "norm1000", "commands": [f"point {cx} {cy} target"], "done": True}
+        return {"say": "Previewing click.", "coord_space": "norm1000", "commands": [f"click {cx} {cy}"], "done": True}
     if "explain" in low or mode == "guide":
-        return {"say": "Offline demo mode is active. Add a free API key in Settings for live vision.", "commands": [f"answer Demo mode active"], "done": True}
-    return {"say": f"Demo mode received: {goal[:80]}", "commands": ["done"], "done": True}
+        return {"say": "Offline demo mode is active. Add a free API key in Settings for live vision.", "coord_space": "norm1000", "commands": ["answer Demo mode active"], "done": True}
+    return {"say": f"Demo mode received: {goal[:80]}", "coord_space": "norm1000", "commands": ["done"], "done": True}
 
 
 def _extract_gemini_text(payload: dict[str, Any]) -> str:
@@ -134,8 +157,62 @@ def _extract_openai_text(payload: dict[str, Any]) -> str:
     return str(content or "").strip()
 
 
+def _convert_command_coords(
+    line: str,
+    coord_space: str,
+    frame: Optional[CapturedFrame],
+) -> tuple[str, Optional[tuple[float, float]], list[str]]:
+    """Convert normalized [0..1000] command args to exact frame pixel coords.
+
+    Returns (rewritten_line, first_frame_point_or_None, tail_args).
+    """
+    verb, args = parse_command_line(line)
+    if not frame or not args or args[0].startswith("#"):
+        return line, None, args
+    if coord_space != "norm1000":
+        if verb in ("click", "double", "move", "point", "scroll") and len(args) >= 2:
+            try:
+                return line, (float(args[0]), float(args[1])), args[2:]
+            except ValueError:
+                return line, None, args
+        return line, None, args
+
+    fw, fh = frame.width, frame.height
+    try:
+        if verb in ("click", "double", "move") and len(args) >= 2:
+            fx, fy = norm_to_frame(float(args[0]), float(args[1]), fw, fh)
+            tail = args[2:]
+            return " ".join([verb, str(int(round(fx))), str(int(round(fy))), *tail]), (fx, fy), tail
+        if verb == "point" and len(args) >= 2:
+            fx, fy = norm_to_frame(float(args[0]), float(args[1]), fw, fh)
+            tail = args[2:]
+            return " ".join([verb, str(int(round(fx))), str(int(round(fy))), *tail]), (fx, fy), tail
+        if verb == "scroll" and len(args) >= 4:
+            fx, fy = norm_to_frame(float(args[0]), float(args[1]), fw, fh)
+            return " ".join([verb, str(int(round(fx))), str(int(round(fy))), args[2], args[3]]), (fx, fy), args[2:]
+        if verb in ("drag", "arrow", "line") and len(args) >= 4:
+            x1, y1 = norm_to_frame(float(args[0]), float(args[1]), fw, fh)
+            x2, y2 = norm_to_frame(float(args[2]), float(args[3]), fw, fh)
+            tail = args[4:]
+            return " ".join([verb, str(int(round(x1))), str(int(round(y1))), str(int(round(x2))), str(int(round(y2))), *tail]), (x1, y1), tail
+        if verb in ("box", "highlight", "ellipse") and len(args) >= 4:
+            x1, y1 = norm_to_frame(float(args[0]), float(args[1]), fw, fh)
+            bw = float(args[2]) * max(1, fw - 1) / 1000.0
+            bh = float(args[3]) * max(1, fh - 1) / 1000.0
+            tail = args[4:]
+            return " ".join([verb, str(int(round(x1))), str(int(round(y1))), str(int(round(bw))), str(int(round(bh))), *tail]), (x1, y1), tail
+        if verb == "circle" and len(args) >= 3:
+            cx, cy = norm_to_frame(float(args[0]), float(args[1]), fw, fh)
+            r = float(args[2]) * max(1, min(fw, fh) - 1) / 1000.0
+            tail = args[3:]
+            return " ".join([verb, str(int(round(cx))), str(int(round(cy))), str(int(round(r))), *tail]), (cx, cy), tail
+    except ValueError:
+        pass
+    return line, None, args
+
+
 class ZeroEngine:
-    """Native standalone multi-provider vision agent engine."""
+    """Native standalone multi-provider vision agent engine with pixel-level grounding."""
 
     def __init__(
         self,
@@ -184,7 +261,6 @@ class ZeroEngine:
         chosen = provider_override or cfg.provider
         vendor, _ = split_provider(chosen)
         if vendor not in ("fake", "ollama", "lmstudio", "vllm", "local") and not get_key(vendor, mode=cfg.key_rotation_mode):
-            # Allow starting in standby so zero-API local commands & Hinglish still work immediately!
             note = f"Zero engine ready (no {vendor} API key set — zero-API mode active)"
         else:
             note = f"Zero native engine ready ({chosen})"
@@ -292,7 +368,7 @@ class ZeroEngine:
         lines = [
             f"USER GOAL: {goal}",
             f"MODE: {mode}",
-            f"FRAME_SIZE: [{fw}, {fh}]",
+            f"FRAME_SIZE: [{fw}, {fh}] (use coord_space='norm1000' matching the 0..1000 border ruler, OR prefer #N!)",
             f"ACTIVE_WINDOW: {(fg.exe + ' — ' + fg.title[:60]) if fg else 'unknown'}",
         ]
         if cfg.app_notes_enabled and cfg.target_app:
@@ -301,34 +377,33 @@ class ZeroEngine:
                 lines.append("APP_NOTES: " + " | ".join(notes[:5]))
         if elements:
             compact = []
-            for el in elements[:30]:
-                compact.append(
-                    f"#{el['n']} {el.get('role', '')} \"{el.get('title', '')[:40]}\" "
-                    f"[{el['x']},{el['y']},{el['w']},{el['h']}]"
-                )
-            lines.append("UI_ELEMENTS:\n" + "\n".join(compact))
+            for el in elements[:60]:
+                nx = int(round(el["x"] * 1000.0 / max(1, fw)))
+                ny = int(round(el["y"] * 1000.0 / max(1, fh)))
+                nw = int(round(el["w"] * 1000.0 / max(1, fw)))
+                nh = int(round(el["h"] * 1000.0 / max(1, fh)))
+                title = (el.get("title") or "").strip()[:48]
+                compact.append(f'#{el["n"]} {el.get("role", "")} "{title}" norm[{nx},{ny},{nw},{nh}]')
+            lines.append("UI_ELEMENTS (marked on screenshot as #N boxes):\n" + "\n".join(compact))
         if history:
             lines.append("PREVIOUS_ACTIONS:\n" + "\n".join(history[-6:]))
         return "\n\n".join(lines)
 
-    def _call_model(
+    def _call_vision_raw(
         self,
         provider_spec: str,
-        prompt: str,
-        frame: Optional[CapturedFrame],
+        system_prompt: str,
+        user_prompt: str,
+        img_jpeg: bytes,
         cfg: AppConfig,
-        goal: str,
-        mode: str,
-    ) -> tuple[dict[str, Any], str]:
+        max_tokens: int = 512,
+    ) -> tuple[str, str]:
         vendor, model = split_provider(provider_spec)
-        if vendor == "fake":
-            return _demo_reply(goal, frame, mode), ""
-
-        img_b64 = base64.b64encode(frame.jpeg).decode("ascii") if frame is not None else ""
+        img_b64 = base64.b64encode(img_jpeg).decode("ascii") if img_jpeg else ""
 
         if vendor == "ollama":
             url = "http://127.0.0.1:11434/api/chat"
-            user_msg: dict[str, Any] = {"role": "user", "content": prompt}
+            user_msg: dict[str, Any] = {"role": "user", "content": user_prompt}
             if img_b64:
                 user_msg["images"] = [img_b64]
             try:
@@ -338,23 +413,22 @@ class ZeroEngine:
                         "model": model or "qwen2.5vl:7b",
                         "stream": False,
                         "format": "json",
-                        "messages": [{"role": "system", "content": _SYSTEM_PROMPT}, user_msg],
+                        "messages": [{"role": "system", "content": system_prompt}, user_msg],
                     },
                     timeout=60.0,
                 )
                 if r.status_code != 200:
-                    return {}, f"Ollama HTTP {r.status_code}: {r.text[:160]}"
-                raw = ((r.json().get("message") or {}).get("content")) or ""
-                return parse_agent_reply(raw), ""
+                    return "", f"Ollama HTTP {r.status_code}: {r.text[:160]}"
+                return ((r.json().get("message") or {}).get("content")) or "", ""
             except Exception as exc:
-                return {}, scrub_secret(f"Ollama error: {exc}")
+                return "", scrub_secret(f"Ollama error: {exc}")
 
         if vendor == "gemini":
             model_name = model or "gemini-3.5-flash-lite"
             keys = get_keys("gemini", mode=cfg.key_rotation_mode)
             if not keys:
-                return {}, "No Gemini API key configured. Add one in Settings → API Keys."
-            parts: list[dict[str, Any]] = [{"text": _SYSTEM_PROMPT + "\n\n" + prompt}]
+                return "", "No Gemini API key configured. Add one in Settings → API Keys."
+            parts: list[dict[str, Any]] = [{"text": system_prompt + "\n\n" + user_prompt}]
             if img_b64:
                 parts.append({"inline_data": {"mime_type": "image/jpeg", "data": img_b64}})
             last_err = ""
@@ -367,8 +441,8 @@ class ZeroEngine:
                         json={
                             "contents": [{"parts": parts}],
                             "generationConfig": {
-                                "temperature": 0.2,
-                                "maxOutputTokens": 512,
+                                "temperature": 0.1,
+                                "maxOutputTokens": max_tokens,
                                 "responseMimeType": "application/json",
                             },
                         },
@@ -377,7 +451,7 @@ class ZeroEngine:
                     if r.status_code == 200:
                         if key_id != "env":
                             key_pool.record_success("gemini", key_id)
-                        return parse_agent_reply(_extract_gemini_text(r.json())), ""
+                        return _extract_gemini_text(r.json()), ""
                     if r.status_code == 429:
                         if key_id != "env":
                             key_pool.record_rate_limit("gemini", key_id, cooldown_s=90)
@@ -391,7 +465,7 @@ class ZeroEngine:
                     last_err = f"Gemini HTTP {r.status_code}: {r.text[:160]}"
                 except Exception as exc:
                     last_err = scrub_secret(f"Gemini error: {exc}")
-            return {}, last_err or "All Gemini keys failed"
+            return "", last_err or "All Gemini keys failed"
 
         if vendor in ("nvidia", "openrouter", "openai", "deepseek"):
             base_map = {
@@ -402,8 +476,8 @@ class ZeroEngine:
             }
             keys = get_keys(vendor, mode=cfg.key_rotation_mode)
             if not keys:
-                return {}, f"No {vendor} API key configured. Add one in Settings → API Keys."
-            content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+                return "", f"No {vendor} API key configured. Add one in Settings → API Keys."
+            content: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
             if img_b64:
                 content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}})
             url = f"{base_map[vendor]}/chat/completions"
@@ -419,10 +493,10 @@ class ZeroEngine:
                         headers=headers,
                         json={
                             "model": model,
-                            "temperature": 0.2,
-                            "max_tokens": 512,
+                            "temperature": 0.1,
+                            "max_tokens": max_tokens,
                             "messages": [
-                                {"role": "system", "content": _SYSTEM_PROMPT},
+                                {"role": "system", "content": system_prompt},
                                 {"role": "user", "content": content},
                             ],
                         },
@@ -431,7 +505,7 @@ class ZeroEngine:
                     if r.status_code == 200:
                         if key_id != "env":
                             key_pool.record_success(vendor, key_id)
-                        return parse_agent_reply(_extract_openai_text(r.json())), ""
+                        return _extract_openai_text(r.json()), ""
                     if r.status_code == 429:
                         if key_id != "env":
                             key_pool.record_rate_limit(vendor, key_id, cooldown_s=90)
@@ -445,9 +519,64 @@ class ZeroEngine:
                     last_err = f"{vendor} HTTP {r.status_code}: {r.text[:160]}"
                 except Exception as exc:
                     last_err = scrub_secret(f"{vendor} error: {exc}")
-            return {}, last_err or f"All {vendor} keys failed"
+            return "", last_err or f"All {vendor} keys failed"
 
-        return {}, f"Unsupported provider: {provider_spec}"
+        return "", f"Unsupported provider: {provider_spec}"
+
+    def _call_model(
+        self,
+        provider_spec: str,
+        prompt: str,
+        frame: Optional[CapturedFrame],
+        annotated_jpeg: bytes,
+        cfg: AppConfig,
+        goal: str,
+        mode: str,
+    ) -> tuple[dict[str, Any], str]:
+        vendor, _ = split_provider(provider_spec)
+        if vendor == "fake":
+            return _demo_reply(goal, frame, mode), ""
+        raw, err = self._call_vision_raw(provider_spec, _SYSTEM_PROMPT, prompt, annotated_jpeg, cfg, max_tokens=512)
+        if err:
+            return {}, err
+        return parse_agent_reply(raw), ""
+
+    def _refine_with_zoom(
+        self,
+        provider_spec: str,
+        frame: CapturedFrame,
+        goal: str,
+        fx: float,
+        fy: float,
+        cfg: AppConfig,
+    ) -> Optional[tuple[float, float]]:
+        """2-pass 3x zoom crop to snap an unlabeled coordinate click to exact pixel center."""
+        vendor, _ = split_provider(provider_spec)
+        if vendor in ("fake", "ollama"):
+            return None
+        try:
+            crop_jpeg, crop_box = make_zoom_crop(frame, fx, fy, radius_px=115, scale=3)
+            raw, err = self._call_vision_raw(
+                provider_spec,
+                _ZOOM_REFINE_PROMPT,
+                f"TARGET: {goal}",
+                crop_jpeg,
+                cfg,
+                max_tokens=96,
+            )
+            if err or not raw:
+                return None
+            match = re.search(r"\{.*\}", raw, flags=re.S)
+            if not match:
+                return None
+            data = json.loads(match.group(0))
+            nx = float(data.get("nx"))
+            ny = float(data.get("ny"))
+            if 0.0 <= nx <= 1000.0 and 0.0 <= ny <= 1000.0:
+                return crop_norm_to_frame(nx, ny, crop_box, frame.width, frame.height)
+        except Exception:
+            return None
+        return None
 
     def _run_task(self, goal: str) -> None:
         cfg = self.cfg_getter()
@@ -478,7 +607,12 @@ class ZeroEngine:
                 self.on_event({"type": "privacy.blackout", "count": frame.blacked_out_count})
 
             elements: list[dict[str, Any]] = []
-            ax_hwnd = (frame.target_hwnd if frame else 0) or getattr(self.executor, "last_user_hwnd", 0)
+            fg_now = frontmost_window()
+            ax_hwnd = (
+                (frame.target_hwnd if frame else 0)
+                or (fg_now.hwnd if fg_now and fg_now.hwnd else 0)
+                or getattr(self.executor, "last_user_hwnd", 0)
+            )
             if frame is not None and ax_hwnd:
                 self._seq += 1
                 ax = self.uia.scan_window(
@@ -490,15 +624,23 @@ class ZeroEngine:
                 )
                 elements = list(ax.get("elements") or [])
 
+            annotated_jpeg = frame.jpeg if frame is not None else b""
+            if frame is not None:
+                try:
+                    annotated_jpeg = annotate_frame_for_vlm(frame, elements, draw_som=True, draw_grid=True)
+                except Exception:
+                    annotated_jpeg = frame.jpeg
+
             prompt = self._build_prompt(goal, mode, frame, elements, history, cfg)
             provider = self._active_provider or cfg.provider
-            plan, err = self._call_model(provider, prompt, frame, cfg, goal, mode)
+            plan, err = self._call_model(provider, prompt, frame, annotated_jpeg, cfg, goal, mode)
             if err:
                 self.on_event({"type": "error", "data": {"message": err}})
                 self.on_event({"type": "computer.label.updated", "data": {"label": "Listening"}})
                 return
 
             say_text = plan.get("say", "")
+            coord_space = plan.get("coord_space", "norm1000")
             commands = plan.get("commands") or []
             if say_text:
                 self.on_event({"type": "say", "data": {"text": say_text}})
@@ -508,10 +650,25 @@ class ZeroEngine:
 
             self.on_event({"type": "computer.label.updated", "data": {"label": "Working"}})
 
-            for line in commands:
+            for raw_line in commands:
                 if self._stop_requested or not self._running:
                     self.on_event({"type": "computer.label.updated", "data": {"label": "Paused"}})
                     return
+
+                line, first_pt, tail = _convert_command_coords(raw_line, coord_space, frame)
+                verb, args = parse_command_line(line)
+                source = "cmd"
+                if args and args[0].startswith("#"):
+                    source = f"UIA {args[0]}"
+                elif first_pt is not None and frame is not None:
+                    source = "norm-grid" if coord_space == "norm1000" else "px-grid"
+                    # 2-pass 3x zoom-crop pixel refinement for coordinate clicks/doubles/moves
+                    if verb in ("click", "double", "move") and mode != "guide":
+                        refined = self._refine_with_zoom(provider, frame, goal, first_pt[0], first_pt[1], cfg)
+                        if refined is not None:
+                            rfx, rfy = refined
+                            line = " ".join([verb, str(int(round(rfx))), str(int(round(rfy))), *tail])
+                            source = "zoom-3x"
 
                 if cfg.confirmations and not cfg.autonomous_mode and _SENSITIVE_ACTION_RE.search(line):
                     self.on_event({"type": "computer.label.updated", "data": {"label": "Waiting for you"}})
@@ -538,14 +695,19 @@ class ZeroEngine:
                     cfg.dry_run_ghost_preview,
                 )
                 lat_ms = round((time.monotonic() - started_t) * 1000.0, 1)
-                self.on_event({
+                evt_payload: dict[str, Any] = {
                     "type": "client.action_executed",
                     "line": line,
                     "mode": mode,
                     "ok": bool(res.get("ok")),
                     "error": str(res.get("error", "")),
                     "latency_ms": lat_ms,
-                })
+                    "source": str(res.get("source") or source),
+                }
+                if "sx" in res and "sy" in res and res["sx"] is not None:
+                    evt_payload["sx"] = int(res["sx"])
+                    evt_payload["sy"] = int(res["sy"])
+                self.on_event(evt_payload)
                 history.append(f"{line} -> {'ok' if res.get('ok') else res.get('error', 'error')}")
                 if line.strip().lower() == "done":
                     plan["done"] = True

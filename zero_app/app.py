@@ -1006,23 +1006,36 @@ class ZeroController:
             line = str(evt.get("line", ""))
             ok = bool(evt.get("ok"))
             lat = evt.get("latency_ms", 0.0)
+            src = str(evt.get("source") or "")
+            sx = evt.get("sx")
+            sy = evt.get("sy")
             icon = "✓" if ok else "✕"
             col = "#34C77B" if ok else "#F05665"
-            self.popover.add_step(f"{icon} {line}  ({lat:.0f} ms)", col)
-            # Record action coordinates for interactive Action Timeline (#9)
-            tx = ty = None
-            import re as _re
-            m_xy = _re.search(r"^(?:click|double|move|scroll)\s+(\d+)\s+(\d+)", line, _re.I)
-            if m_xy:
-                tx, ty = int(m_xy.group(1)), int(m_xy.group(2))
+            px_tag = f" @ ({sx}, {sy})" if sx is not None and sy is not None else ""
+            src_tag = f" · {src}" if src and src != "cmd" else ""
+            self.popover.add_step(f"{icon} {line}{px_tag}{src_tag}  ({lat:.0f} ms)", col)
+            # Record exact physical pixel coordinates for interactive Action Timeline (#9)
+            tx = int(sx) if sx is not None else None
+            ty = int(sy) if sy is not None else None
+            if tx is None or ty is None:
+                import re as _re
+                m_xy = _re.search(r"^(?:click|double|move|scroll)\s+(\d+)\s+(\d+)", line, _re.I)
+                if m_xy:
+                    tx, ty = int(m_xy.group(1)), int(m_xy.group(2))
             self.timeline.add(line=line, mode=str(evt.get("mode", self.cfg.mode)), ok=ok, x=tx, y=ty)
-            append_history({
+            hist_rec: dict[str, Any] = {
                 "mode": evt.get("mode", self.cfg.mode),
                 "line": line,
                 "text": self._last_task_text,
                 "latency_ms": lat,
                 "status": "ok" if ok else str(evt.get("error", "error")),
-            })
+            }
+            if tx is not None and ty is not None:
+                hist_rec["sx"] = tx
+                hist_rec["sy"] = ty
+            if src:
+                hist_rec["source"] = src
+            append_history(hist_rec)
             return
 
         if etype == "task.updated":

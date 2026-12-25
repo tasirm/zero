@@ -7,6 +7,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
 import os
+import re
 import sys
 import threading
 import time
@@ -930,13 +931,27 @@ def _app_paths_exe(exe_name: str) -> Optional[str]:
     return None
 
 
+_GENERIC_APP_TOKENS = {
+    "disk", "local", "drive", "volume", "file", "files", "folder", "folders",
+    "window", "app", "open", "launch", "start", "this", "that", "my", "the",
+    "new", "pc", "computer", "item", "icon", "page", "tab", "button",
+    "double", "click", "move", "show", "view", "system", "windows", "cleanup",
+}
+
+
 def resolve_windows_app(query: str) -> Optional[str]:
-    """Resolve a human app name (e.g. 'microsoft edge', 'chrome', 'settings') to a launchable target."""
+    """Resolve a human app name, drive ('Local Disk D', 'D:'), or folder to a launchable target."""
     import shutil
+    from .visual_grounding import parse_drive_or_path
 
     q = (query or "").strip().strip('"').strip("'").rstrip(".").lower()
     if not q:
         return None
+
+    # 0. Explicit drive letters / 'Local Disk D' / known user folders (prevents matching 'Disk Cleanup'!)
+    drive_or_path = parse_drive_or_path(q)
+    if drive_or_path:
+        return drive_or_path
 
     # 1. Exact alias map (ms-settings:, msedge, chrome, ...)
     alias = _APP_ALIASES.get(q)
@@ -947,12 +962,17 @@ def resolve_windows_app(query: str) -> Optional[str]:
         if found_path:
             return found_path
 
-    # 2. Direct Start Menu .lnk exact or fuzzy match
+    # 2. Direct Start Menu .lnk exact or tight substring match
     shortcuts = _start_menu_shortcuts()
     if q in shortcuts:
         return shortcuts[q]
     for name, path in shortcuts.items():
-        if q in name or name in q:
+        if q == name or (len(q) >= 4 and (q in name or name in q) and q not in _GENERIC_APP_TOKENS):
+            # Guard against 'local disk d' matching 'disk cleanup'
+            q_tokens = set(re.findall(r"[a-z0-9]+", q))
+            n_tokens = set(re.findall(r"[a-z0-9]+", name))
+            if q_tokens & {"disk", "drive", "local", "volume"} and not (n_tokens & {"disk", "drive", "local"} and q_tokens <= n_tokens):
+                continue
             return path
 
     # 3. Registry App Paths / PATH
@@ -962,8 +982,9 @@ def resolve_windows_app(query: str) -> Optional[str]:
     if app_path:
         return app_path
 
-    # 4. Token match on Start Menu shortcuts (handles "microsft edge" typo -> matches "edge"!)
-    tokens = [t for t in q.replace("-", " ").split() if len(t) >= 3]
+    # 4. Distinctive token match on Start Menu shortcuts (handles "microsft edge" typo -> matches "edge"!)
+    #    Skip generic tokens like 'disk', 'local', 'drive', 'file', 'folder' so 'Local Disk D' never hits 'Disk Cleanup'.
+    tokens = [t for t in q.replace("-", " ").split() if len(t) >= 3 and t not in _GENERIC_APP_TOKENS]
     for tok in reversed(tokens):  # usually last word is distinctive: "edge", "chrome", "code"
         for name, path in shortcuts.items():
             if tok in name:
@@ -976,19 +997,24 @@ def resolve_windows_app(query: str) -> Optional[str]:
 
 
 def launch_windows_app(query: str) -> tuple[bool, str]:
-    """Launch any installed Windows app by friendly name. Returns (ok, display_or_error)."""
+    """Launch any installed Windows app, drive ('Local Disk D'), or folder. Returns (ok, display_or_error)."""
     import subprocess
 
     target = resolve_windows_app(query)
     if not target:
         return False, "open_not_found"
     try:
+        if target.startswith("shell:"):
+            subprocess.Popen(["explorer.exe", target], shell=False)
+            return True, "This PC"
         os.startfile(target)  # type: ignore[attr-defined]
+        if re.match(r"^[A-Za-z]:\\?$", target):
+            return True, f"Local Disk ({target[0].upper()}:)"
         label = os.path.splitext(os.path.basename(target))[0] if os.path.exists(target) else target
         return True, label
     except Exception:
         try:
-            subprocess.Popen([target], shell=False)
+            subprocess.Popen(["explorer.exe", target] if os.path.isdir(target) else [target], shell=False)
             return True, target
         except Exception:
             return False, "open_not_found"

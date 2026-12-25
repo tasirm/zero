@@ -81,6 +81,9 @@ class CommandExecutor:
     def _emit_companion(self, sx: int, sy: int, label: str = "", ghost: bool = False) -> None:
         self.on_overlay({"kind": "move_companion", "x": sx, "y": sy, "label": label, "ghost": ghost})
 
+    def _emit_reticle(self, sx: int, sy: int, label: str = "", color: str = "#D2F56A", ttl_ms: int = 1600) -> None:
+        self.on_overlay({"kind": "reticle", "x": sx, "y": sy, "label": label, "color": color, "ttl_ms": ttl_ms})
+
     def _emit_ghost_click(self, sx: int, sy: int, label: str) -> None:
         self.on_overlay({"kind": "ghost_click", "x": sx, "y": sy, "label": label})
 
@@ -207,35 +210,64 @@ class CommandExecutor:
             n = int(args[0][1:])
             entry = self.uia.get_element(n)
             if entry:
-                sx = (entry.rect[0] + entry.rect[2]) // 2
-                sy = (entry.rect[1] + entry.rect[3]) // 2
+                sx = (entry.rect[0] + entry.rect[2]) // 2 + int(self.pointer_offset_x)
+                sy = (entry.rect[1] + entry.rect[3]) // 2 + int(self.pointer_offset_y)
                 self._emit_companion(sx, sy, f"{verb} #{n}")
+                self._emit_reticle(sx, sy, f"#{n} ({sx},{sy})", color="#34D399")
+            else:
+                sx = sy = None
+            if verb == "double":
+                # UIA Invoke on File Explorer list items opens them; otherwise exact double-click at center!
+                if entry and mode == "drive":
+                    self._ensure_not_self_focused(mode)
+                    self.drive.click(sx, sy, button="left", count=2)
+                    return ok(sx=sx, sy=sy, source=f"uia#{n}")
+                if entry and mode == "background":
+                    s_bg, e_bg = background_click(sx, sy, target_pids, button="left", count=2)
+                    return ok(sx=sx, sy=sy, source=f"uia#{n}") if s_bg else fail(e_bg)
+                success, err = self.uia.perform_element_action(n, "press", confirmed=confirmed)
+                return ok(sx=sx, sy=sy, source=f"uia#{n}") if success else fail(err)
             if verb == "type":
                 txt = args[1] if len(args) >= 2 else ""
                 success, err = self.uia.perform_element_action(n, "type", txt, confirmed=confirmed)
             else:
                 success, err = self.uia.perform_element_action(n, verb, confirmed=confirmed)
             if success:
-                return ok()
+                return ok(sx=sx, sy=sy, source=f"uia#{n}")
             if mode == "background":
+                if entry and verb == "click":
+                    s_bg, e_bg = background_click(sx, sy, target_pids, button="left", count=1)
+                    return ok(sx=sx, sy=sy, source=f"uia#{n}") if s_bg else fail(e_bg)
                 return fail(err)
-            # In Drive mode fallback to coordinate click/type if UIA pattern unsupported
+            # In Drive mode fallback to exact UIA center coordinate click/type
             if entry:
-                sx = (entry.rect[0] + entry.rect[2]) // 2
-                sy = (entry.rect[1] + entry.rect[3]) // 2
+                self._ensure_not_self_focused(mode)
                 self.drive.click(sx, sy)
                 if verb == "type" and len(args) >= 2:
                     s2, e2 = self.drive.type_text(args[1], abort_fn=self.is_stopped)
-                    return ok() if s2 else fail(e2)
-                return ok()
+                    return ok(sx=sx, sy=sy, source=f"uia#{n}") if s2 else fail(e2)
+                return ok(sx=sx, sy=sy, source=f"uia#{n}")
             return fail(err)
 
-        # Open apps / URLs / folders (Smart Windows App Resolver: aliases, Start Menu .lnk, App Paths)
+        # Open apps / drives / folders / URLs
         if verb == "open" and args:
             what = " ".join(args).strip().strip('"')
             if re.match(r"^(https?://|mailto:)", what, re.I):
                 webbrowser.open(what)
                 return ok(observed={"open": "url"})
+            from .visual_grounding import parse_drive_or_path
+
+            path_target = parse_drive_or_path(what)
+            if path_target:
+                try:
+                    if path_target.startswith("shell:"):
+                        subprocess.Popen(["explorer.exe", path_target], shell=False)
+                        return ok(observed={"open": "path", "opened_app": "This PC"})
+                    os.startfile(path_target)  # type: ignore[attr-defined]
+                    return ok(observed={"open": "path", "opened_app": path_target})
+                except Exception:
+                    subprocess.Popen(["explorer.exe", path_target], shell=False)
+                    return ok(observed={"open": "path", "opened_app": path_target})
             matched = find_target_windows(what)
             if matched:
                 if mode == "drive":
@@ -250,10 +282,11 @@ class CommandExecutor:
         # Coordinate & input actions
         if verb == "move" and len(args) >= 2:
             sx, sy = self._screen_pt(frame, float(args[0]), float(args[1]))
-            self._emit_companion(sx, sy, "")
+            self._emit_companion(sx, sy, f"({sx},{sy})")
+            self._emit_reticle(sx, sy, f"({sx},{sy})", color="#38BDF8", ttl_ms=1400)
             if mode == "drive":
                 self.drive.move(sx, sy)
-            return ok()
+            return ok(sx=sx, sy=sy)
 
         if verb in ("click", "double") and len(args) >= 2:
             sx, sy = self._screen_pt(frame, float(args[0]), float(args[1]))
@@ -265,12 +298,14 @@ class CommandExecutor:
                     button = tl
                 elif tl.startswith("x") and tl[1:].isdigit():
                     count = min(3, max(1, int(tl[1:])))
-            self._emit_companion(sx, sy, f"{verb}")
+            self._emit_companion(sx, sy, f"{verb} ({sx},{sy})")
+            self._emit_reticle(sx, sy, f"({sx},{sy})", color="#D2F56A", ttl_ms=1600)
             if mode == "background":
                 s, e = background_click(sx, sy, target_pids, button=button, count=count)
-                return ok() if s else fail(e)
+                return ok(sx=sx, sy=sy) if s else fail(e)
+            self._ensure_not_self_focused(mode)
             self.drive.click(sx, sy, button=button, count=count)
-            return ok()
+            return ok(sx=sx, sy=sy)
 
         if verb == "drag" and len(args) >= 4:
             x1, y1 = self._screen_pt(frame, float(args[0]), float(args[1]))

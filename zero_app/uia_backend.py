@@ -46,9 +46,14 @@ class UIABackend:
         frame_size: tuple[int, int],
         screen_size: tuple[int, int],
         frame_seq: int = 0,
-        max_elements: int = 80,
+        max_elements: int = 160,
     ) -> dict[str, Any]:
-        """Collect interactive UI elements from hwnd for Zero's UI grounding table."""
+        """Collect interactive UI elements from hwnd for Zero's UI grounding table.
+
+        Scans up to depth 12 so Windows 11 File Explorer items (e.g. 'Local Disk (C:)',
+        'Local Disk (D:)', files, folders) and deeply nested Chromium controls are captured
+        with exact physical pixel rectangles.
+        """
         if auto is None or not hwnd:
             return {"table": "", "frame_seq": frame_seq, "frame": list(frame_size), "elements": []}
 
@@ -73,10 +78,10 @@ class UIABackend:
                     return {"table": "", "frame_seq": int(frame_seq), "frame": [int(fw), int(fh)], "elements": []}
                 idx = 1
                 queue = [(root, 0)]
-                deadline = time.monotonic() + 1.2
+                deadline = time.monotonic() + 1.6
                 while queue and idx <= max_elements and time.monotonic() < deadline:
                     ctrl, depth = queue.pop(0)
-                    if depth > 6:
+                    if depth > 12:
                         continue
                     try:
                         ctype = ctrl.ControlTypeName
@@ -109,29 +114,33 @@ class UIABackend:
                                 fy = int((r.top - oy) * sy)
                                 fwidth = max(1, int(r.width() * sx))
                                 fheight = max(1, int(r.height() * sy))
-                                entries[idx] = UIElementEntry(
-                                    n=idx,
-                                    role=role,
-                                    name=name,
-                                    rect=(r.left, r.top, r.right, r.bottom),
-                                    is_password=is_pw,
-                                    is_enabled=enabled,
-                                    control=ctrl,
-                                )
-                                el_role = "password" if is_pw else role
-                                el_payload: dict[str, Any] = {
-                                    "n": idx,
-                                    "role": el_role,
-                                    "x": fx,
-                                    "y": fy,
-                                    "w": fwidth,
-                                    "h": fheight,
-                                    "enabled": enabled,
-                                }
-                                if not is_pw and name:
-                                    el_payload["title"] = name
-                                wire_elements.append(el_payload)
-                                idx += 1
+                                # Skip off-screen elements so #N slots go to visible controls only
+                                if fx >= fw or fy >= fh or fx + fwidth <= 0 or fy + fheight <= 0:
+                                    pass
+                                else:
+                                    entries[idx] = UIElementEntry(
+                                        n=idx,
+                                        role=role,
+                                        name=name,
+                                        rect=(r.left, r.top, r.right, r.bottom),
+                                        is_password=is_pw,
+                                        is_enabled=enabled,
+                                        control=ctrl,
+                                    )
+                                    el_role = "password" if is_pw else role
+                                    el_payload: dict[str, Any] = {
+                                        "n": idx,
+                                        "role": el_role,
+                                        "x": fx,
+                                        "y": fy,
+                                        "w": fwidth,
+                                        "h": fheight,
+                                        "enabled": enabled,
+                                    }
+                                    if not is_pw and name:
+                                        el_payload["title"] = name
+                                    wire_elements.append(el_payload)
+                                    idx += 1
                         except Exception:
                             pass
                     try:

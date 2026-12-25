@@ -397,10 +397,24 @@ class SettingsDialog(QDialog):
         self.remote_chk.setChecked(self.cfg.remote_enabled)
         form.addRow("", self.remote_chk)
 
+        rem_row = QHBoxLayout()
         rem_lbl = QLabel(self._remote_url if self._remote_url else "Save & Apply with remote enabled to generate LAN URL")
         rem_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         rem_lbl.setStyleSheet("color: #749EFF; font-size: 11px;")
-        form.addRow("Phone URL:", rem_lbl)
+        rem_row.addWidget(rem_lbl, 1)
+        if self._remote_url:
+            copy_url_btn = QPushButton("Copy URL")
+            copy_url_btn.setFixedWidth(84)
+
+            def _copy_remote_url():
+                from PySide6.QtWidgets import QApplication
+
+                QApplication.clipboard().setText(self._remote_url)
+                copy_url_btn.setText("Copied!")
+
+            copy_url_btn.clicked.connect(_copy_remote_url)
+            rem_row.addWidget(copy_url_btn)
+        form.addRow("Phone URL:", rem_row)
 
         self.tts_rate = QSpinBox()
         self.tts_rate.setRange(-6, 6)
@@ -540,8 +554,8 @@ class SettingsDialog(QDialog):
         summary.setStyleSheet("font-weight: 600; color: #34C77B;")
         layout.addWidget(summary)
 
-        table = QTableWidget(len(hist), 5)
-        table.setHorizontalHeaderLabels(["Time", "Mode", "Action / Task", "Latency", "Status"])
+        table = QTableWidget(len(hist), 8)
+        table.setHorizontalHeaderLabels(["Time", "Mode", "Action / Task", "Coords", "Source", "Verified", "Latency", "Status"])
         table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         for row, item in enumerate(hist):
@@ -549,9 +563,21 @@ class SettingsDialog(QDialog):
             table.setItem(row, 0, QTableWidgetItem(ts))
             table.setItem(row, 1, QTableWidgetItem(str(item.get("mode", ""))))
             table.setItem(row, 2, QTableWidgetItem(str(item.get("text", item.get("line", "")))))
+            sx, sy = item.get("sx"), item.get("sy")
+            coords_txt = f"({sx}, {sy})" if sx is not None and sy is not None else "—"
+            table.setItem(row, 3, QTableWidgetItem(coords_txt))
+            table.setItem(row, 4, QTableWidgetItem(str(item.get("source") or "—")))
+            ver = item.get("verified")
+            table.setItem(row, 5, QTableWidgetItem("✓" if ver is True else ("○" if ver is False else "—")))
             lat = item.get("latency_ms")
-            table.setItem(row, 3, QTableWidgetItem(f"{lat:.0f} ms" if isinstance(lat, (int, float)) else "—"))
-            table.setItem(row, 4, QTableWidgetItem(str(item.get("status", ""))))
+            lat_item = QTableWidgetItem(f"{lat:.0f} ms" if isinstance(lat, (int, float)) else "—")
+            timings = item.get("timings")
+            if isinstance(timings, dict):
+                tip = " · ".join(f"{k.replace('_ms', '')}={v:.0f}ms" for k, v in timings.items() if isinstance(v, (int, float)))
+                if tip:
+                    lat_item.setToolTip(tip)
+            table.setItem(row, 6, lat_item)
+            table.setItem(row, 7, QTableWidgetItem(str(item.get("status", ""))))
         layout.addWidget(table, 1)
         return w
 
@@ -601,7 +627,7 @@ class SettingsDialog(QDialog):
             self._diag_table.setItem(i, 1, QTableWidgetItem("OK" if r["ok"] else "Attention"))
             self._diag_table.setItem(i, 2, QTableWidgetItem(str(r["detail"])))
 
-    # ---------------- Tab 7: About Igris & Creator Fingerprint ----------------
+    # ---------------- Tab 7: About Zero & Creator Fingerprint ----------------
     def _build_about_tab(self) -> QWidget:
         from . import (
             APP_NAME,

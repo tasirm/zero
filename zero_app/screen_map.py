@@ -429,21 +429,30 @@ class _PersistentOCRWorker:
 
     def stop(self) -> None:
         if self._proc is not None:
+            proc = self._proc
+            self._proc = None
             try:
-                if self._proc.poll() is None and self._proc.stdin is not None:
-                    self._proc.stdin.write("__QUIT__\n")
-                    self._proc.stdin.flush()
+                if proc.poll() is None and proc.stdin is not None:
+                    proc.stdin.write("__QUIT__\n")
+                    proc.stdin.flush()
+                    proc.wait(timeout=0.5)
             except Exception:
                 pass
-            try:
-                self._proc.terminate()
-                self._proc.wait(timeout=1.5)
-            except Exception:
+            if proc.poll() is None:
                 try:
-                    self._proc.kill()
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
                 except Exception:
-                    pass
-            self._proc = None
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
         if self._script_path is not None:
             try:
                 self._script_path.unlink(missing_ok=True)

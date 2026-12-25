@@ -94,6 +94,6 @@ def run_diagnostics(
     rows.append({
         "name": "MCP Server (Claude/Cursor/Codex)",
         "ok": True,
-        "detail": "Run: .venv\\Scripts\\python.exe -m zero_app.igris_mcp",
+        "detail": "Run: .venv\\Scripts\\python.exe -m zero_app.zero_mcp",
     })
     return rows

@@ -1,4 +1,4 @@
-"""Synthetic pixel-accuracy & latency benchmark for Zero's grounding pipeline.
+r"""Synthetic pixel-accuracy & latency benchmark for Zero's grounding pipeline.
 
 Run:  .\.venv\Scripts\python.exe scripts\bench_grounding.py
 """

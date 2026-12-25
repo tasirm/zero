@@ -15,6 +15,7 @@ from .verifier import compute_thumb, perceptual_diff
 from .win_platform import (
     blackout_rects,
     find_target_windows,
+    frontmost_window,
     list_visible_windows,
     password_manager_rects,
     primary_screen_rect,
@@ -114,6 +115,23 @@ class ScreenCapturer:
             target_pid = tw.pid
             target_title = tw.title
             target_exe = tw.exe
+        elif capture_scope == "window_roi":
+            px, py, pw, ph = primary_screen_rect()
+            origin_x, origin_y, phys_w, phys_h = px, py, pw, ph
+            fg = frontmost_window()
+            if fg is not None and fg.hwnd:
+                l, t, r, b = fg.rect
+                cl = max(px, l)
+                ct = max(py, t)
+                cr = min(px + pw, r)
+                cb = min(py + ph, b)
+                rw, rh = cr - cl, cb - ct
+                if rw >= 320 and rh >= 240 and (rw * rh) < int(pw * ph * 0.75):
+                    origin_x, origin_y, phys_w, phys_h = cl, ct, rw, rh
+                    target_hwnd = fg.hwnd
+                    target_pid = fg.pid
+                    target_title = fg.title
+                    target_exe = fg.exe
         elif capture_scope == "virtual":
             origin_x, origin_y, phys_w, phys_h = virtual_screen_rect()
         else:

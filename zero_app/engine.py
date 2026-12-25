@@ -1,20 +1,20 @@
 """Standalone native AI engine for Zero Desktop AI.
 
 Features:
-- Direct multi-provider vision support: Gemini, NVIDIA Nemotron (NIM), OpenRouter, Ollama, Demo
+- Delegates REST vision calls cleanly to zero_app.providers (Gemini, NVIDIA, OpenRouter, Ollama)
 - Seamless cross-provider HTTP 429 failover mid-task (key rotation + fallback provider)
 - Content-prioritized Set-of-Mark (#N) + 0..1000 ruler grid + 3x zoom-crop pixel refinement
+- Active popup / context-menu HWND prioritization
 - Semantic scene understanding (Files/Folders/Drives, Options/Tabs, Controls, Explorer dir listing, OCR)
 - ConversationMemory multi-turn injection
 - Prompt-injection guardrails (<screen_data trust="untrusted">) + OCR secret redaction
-- Before/after perceptual MAD verification + automatic retry (click -> double / zoom-3x)
+- Safe perceptual MAD verification: click -> double retry ONLY on Explorer/Desktop items
 - Shared cancellation Event (Esc x 2 aborts immediately mid-step)
 - Structured latency breakdown telemetry (capture_ms, uia_ms, ocr_ms, llm_ms, exec_ms)
 """
 
 from __future__ import annotations
 
-import base64
 import json
 import queue
 import re
@@ -27,14 +27,9 @@ import httpx
 
 from .capture import CapturedFrame, ScreenCapturer
 from .command_exec import CommandExecutor, parse_command_line
-from .config import (
-    AppConfig,
-    NVIDIA_NIM_BASE_URL,
-    load_app_notes,
-    load_calibration_profiles,
-    split_provider,
-)
-from .credentials import get_key, get_keys, has_key, key_pool, scrub_secret
+from .config import AppConfig, load_app_notes, load_calibration_profiles, split_provider
+from .credentials import get_key, has_key, scrub_secret
+from .providers import call_vision_provider
 from .screen_map import (
     SceneElement,
     detect_explorer_folder_path,
@@ -45,7 +40,7 @@ from .screen_map import (
 )
 from .uia_backend import UIABackend
 from .verifier import fast_screen_thumb, screen_changed
-from .win_platform import frontmost_window
+from .win_platform import find_active_popup_hwnd, frontmost_window
 
 _MAX_STEPS = 6
 _SENSITIVE_ACTION_RE = re.compile(
@@ -150,25 +145,6 @@ def _demo_reply(goal: str, frame: Optional[CapturedFrame], mode: str) -> dict[st
     return {"say": f"Demo mode received: {goal[:80]}", "coord_space": "norm1000", "commands": ["done"], "done": True}
 
 
-def _extract_gemini_text(payload: dict[str, Any]) -> str:
-    cands = payload.get("candidates") or []
-    if not cands:
-        return ""
-    parts = ((cands[0].get("content") or {}).get("parts")) or []
-    return "\n".join(str(p.get("text", "")) for p in parts if p.get("text")).strip()
-
-
-def _extract_openai_text(payload: dict[str, Any]) -> str:
-    choices = payload.get("choices") or []
-    if not choices:
-        return ""
-    msg = choices[0].get("message") or {}
-    content = msg.get("content", "")
-    if isinstance(content, list):
-        return "\n".join(str(item.get("text", "")) for item in content if isinstance(item, dict)).strip()
-    return str(content or "").strip()
-
-
 def _convert_command_coords(
     line: str,
     coord_space: str,
@@ -222,6 +198,19 @@ def wrap_untrusted_screen_data(content: str) -> str:
     """Isolate observed screen/OCR content from system instructions to reduce prompt injection risk."""
     sanitized = (content or "").replace("</screen_data>", "[/screen_data]")
     return f'<screen_data trust="untrusted">\n{sanitized}\n</screen_data>'
+
+
+def should_retry_as_double(verb: str, active_exe: str, role: str = "") -> bool:
+    """Only retry click -> double on Explorer/Desktop items so browser/dialog buttons never double-submit."""
+    if verb != "click":
+        return False
+    exe_low = (active_exe or "").lower()
+    role_low = (role or "").lower()
+    if role_low in ("listitem", "treeitem", "desktop_icon", "dataitem"):
+        return True
+    if "explorer" in exe_low and role_low not in ("button", "hyperlink", "tabitem", "menuitem", "checkbox", "radio", "combobox", "edit"):
+        return True
+    return False
 
 
 def _provider_chain(primary: str, fallback: str, cfg: AppConfig) -> list[str]:
@@ -433,7 +422,6 @@ class ZeroEngine:
         if history:
             sections.append("PREVIOUS_ACTIONS:\n" + "\n".join(history[-6:]))
 
-        # Everything read from the screen goes strictly inside untrusted delimiters!
         screen_lines = [f"ACTIVE_WINDOW: {active_window_label}"]
         if active_folder:
             screen_lines.append(f"OPEN_EXPLORER_FOLDER: {active_folder}")
@@ -471,147 +459,6 @@ class ZeroEngine:
         sections.append(wrap_untrusted_screen_data("\n\n".join(screen_lines)))
         return "\n\n".join(sections)
 
-    def _call_vision_raw(
-        self,
-        provider_spec: str,
-        system_prompt: str,
-        user_prompt: str,
-        img_jpeg: bytes,
-        cfg: AppConfig,
-        max_tokens: int = 512,
-    ) -> tuple[str, str, int]:
-        """Call a single provider across its key pool. Returns (raw_text, error, last_http_status)."""
-        vendor, model = split_provider(provider_spec)
-        img_b64 = base64.b64encode(img_jpeg).decode("ascii") if img_jpeg else ""
-
-        if vendor == "ollama":
-            url = "http://127.0.0.1:11434/api/chat"
-            user_msg: dict[str, Any] = {"role": "user", "content": user_prompt}
-            if img_b64:
-                user_msg["images"] = [img_b64]
-            try:
-                r = self._http.post(
-                    url,
-                    json={
-                        "model": model or "qwen2.5vl:7b",
-                        "stream": False,
-                        "format": "json",
-                        "messages": [{"role": "system", "content": system_prompt}, user_msg],
-                    },
-                    timeout=60.0,
-                )
-                if r.status_code != 200:
-                    return "", f"Ollama HTTP {r.status_code}: {r.text[:160]}", r.status_code
-                return ((r.json().get("message") or {}).get("content")) or "", "", 200
-            except Exception as exc:
-                return "", scrub_secret(f"Ollama error: {exc}"), 0
-
-        if vendor == "gemini":
-            model_name = model or "gemini-3.5-flash-lite"
-            keys = get_keys("gemini", mode=cfg.key_rotation_mode)
-            if not keys:
-                return "", "No Gemini API key configured. Add one in Settings → API Keys.", 401
-            parts: list[dict[str, Any]] = [{"text": system_prompt + "\n\n" + user_prompt}]
-            if img_b64:
-                parts.append({"inline_data": {"mime_type": "image/jpeg", "data": img_b64}})
-            last_err, last_status = "", 0
-            for key_id, _, secret in keys:
-                if self._is_cancelled():
-                    return "", "cancelled", 0
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-                try:
-                    r = self._http.post(
-                        url,
-                        params={"key": secret},
-                        json={
-                            "contents": [{"parts": parts}],
-                            "generationConfig": {
-                                "temperature": 0.1,
-                                "maxOutputTokens": max_tokens,
-                                "responseMimeType": "application/json",
-                            },
-                        },
-                        timeout=25.0,
-                    )
-                    last_status = r.status_code
-                    if r.status_code == 200:
-                        if key_id != "env":
-                            key_pool.record_success("gemini", key_id)
-                        return _extract_gemini_text(r.json()), "", 200
-                    if r.status_code == 429:
-                        if key_id != "env":
-                            key_pool.record_rate_limit("gemini", key_id, cooldown_s=90)
-                        last_err = "HTTP 429 rate limit on Gemini key"
-                        continue
-                    if r.status_code in (401, 403):
-                        if key_id != "env":
-                            key_pool.record_invalid("gemini", key_id)
-                        last_err = f"HTTP {r.status_code} invalid Gemini key"
-                        continue
-                    last_err = f"Gemini HTTP {r.status_code}: {r.text[:160]}"
-                except Exception as exc:
-                    last_err = scrub_secret(f"Gemini error: {exc}")
-            return "", last_err or "All Gemini keys failed", last_status
-
-        if vendor in ("nvidia", "openrouter", "openai", "deepseek"):
-            base_map = {
-                "nvidia": NVIDIA_NIM_BASE_URL,
-                "openrouter": "https://openrouter.ai/api/v1",
-                "openai": "https://api.openai.com/v1",
-                "deepseek": "https://api.deepseek.com/v1",
-            }
-            keys = get_keys(vendor, mode=cfg.key_rotation_mode)
-            if not keys:
-                return "", f"No {vendor} API key configured. Add one in Settings → API Keys.", 401
-            content: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
-            if img_b64:
-                content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}})
-            url = f"{base_map[vendor]}/chat/completions"
-            last_err, last_status = "", 0
-            for key_id, _, secret in keys:
-                if self._is_cancelled():
-                    return "", "cancelled", 0
-                headers = {"Authorization": f"Bearer {secret}", "Content-Type": "application/json"}
-                if vendor == "openrouter":
-                    headers["HTTP-Referer"] = "https://askzero.vercel.app"
-                    headers["X-Title"] = "Zero Desktop AI"
-                try:
-                    r = self._http.post(
-                        url,
-                        headers=headers,
-                        json={
-                            "model": model,
-                            "temperature": 0.1,
-                            "max_tokens": max_tokens,
-                            "messages": [
-                                {"role": "system", "content": system_prompt},
-                                {"role": "user", "content": content},
-                            ],
-                        },
-                        timeout=28.0,
-                    )
-                    last_status = r.status_code
-                    if r.status_code == 200:
-                        if key_id != "env":
-                            key_pool.record_success(vendor, key_id)
-                        return _extract_openai_text(r.json()), "", 200
-                    if r.status_code == 429:
-                        if key_id != "env":
-                            key_pool.record_rate_limit(vendor, key_id, cooldown_s=90)
-                        last_err = f"HTTP 429 rate limit on {vendor} key"
-                        continue
-                    if r.status_code in (401, 403):
-                        if key_id != "env":
-                            key_pool.record_invalid(vendor, key_id)
-                        last_err = f"HTTP {r.status_code} invalid {vendor} key"
-                        continue
-                    last_err = f"{vendor} HTTP {r.status_code}: {r.text[:160]}"
-                except Exception as exc:
-                    last_err = scrub_secret(f"{vendor} error: {exc}")
-            return "", last_err or f"All {vendor} keys failed", last_status
-
-        return "", f"Unsupported provider: {provider_spec}", 0
-
     def _call_model_with_failover(
         self,
         primary_spec: str,
@@ -622,7 +469,6 @@ class ZeroEngine:
         goal: str,
         mode: str,
     ) -> tuple[dict[str, Any], str, str]:
-        """Try primary provider, then seamlessly fail over to fallback_provider mid-task on 429/errors."""
         chain = _provider_chain(primary_spec, cfg.fallback_provider if cfg.auto_fallback_on_429 else "", cfg)
         last_err = ""
         for idx, spec in enumerate(chain):
@@ -631,7 +477,9 @@ class ZeroEngine:
             vendor, _ = split_provider(spec)
             if vendor == "fake":
                 return _demo_reply(goal, frame, mode), "", spec
-            raw, err, status = self._call_vision_raw(spec, _SYSTEM_PROMPT, prompt, annotated_jpeg, cfg, max_tokens=512)
+            raw, err, status = call_vision_provider(
+                self._http, spec, _SYSTEM_PROMPT, prompt, annotated_jpeg, cfg, self._is_cancelled, max_tokens=512
+            )
             if not err:
                 if idx > 0:
                     self._active_provider = spec
@@ -661,12 +509,14 @@ class ZeroEngine:
             return None
         try:
             crop_jpeg, crop_box = make_zoom_crop(frame, fx, fy, radius_px=115, scale=3)
-            raw, err, _ = self._call_vision_raw(
+            raw, err, _ = call_vision_provider(
+                self._http,
                 provider_spec,
                 _ZOOM_REFINE_PROMPT,
                 f"TARGET: {goal}",
                 crop_jpeg,
                 cfg,
+                self._is_cancelled,
                 max_tokens=96,
             )
             if err or not raw:
@@ -716,17 +566,21 @@ class ZeroEngine:
             if frame is not None and frame.blacked_out_count > 0:
                 self.on_event({"type": "privacy.blackout", "count": frame.blacked_out_count})
 
-            # 2) Active Window UIA + Per-App Calibration + Explorer directory awareness
+            # 2) Prioritize active popup / context menu HWND over parent window
             t_uia = time.monotonic()
             elements: list[dict[str, Any]] = []
             fg_now = frontmost_window()
+            popup_hwnd = find_active_popup_hwnd()
             ax_hwnd = (
-                (frame.target_hwnd if frame else 0)
+                popup_hwnd
+                or (frame.target_hwnd if frame else 0)
                 or (fg_now.hwnd if fg_now and fg_now.hwnd else 0)
                 or getattr(self.executor, "last_user_hwnd", 0)
             )
             active_exe = (fg_now.exe if fg_now else "") or (frame.target_exe if frame else "")
             active_label = (f"{fg_now.exe} — {fg_now.title[:60]}") if fg_now else "unknown"
+            if popup_hwnd:
+                active_label += " [POPUP/MENU OPEN]"
             self._apply_per_app_calibration(active_exe, cfg)
 
             active_folder = ""
@@ -741,7 +595,7 @@ class ZeroEngine:
                     self._seq,
                 )
                 elements = list(ax.get("elements") or [])
-                if "explorer" in active_exe.lower():
+                if "explorer" in active_exe.lower() and not popup_hwnd:
                     active_folder = detect_explorer_folder_path(ax_hwnd)
                     if active_folder:
                         dir_entries = list_explorer_dir_entries(active_folder, limit=35)
@@ -751,18 +605,16 @@ class ZeroEngine:
             t_ocr = time.monotonic()
             ocr_els: list[SceneElement] = []
             annotated_jpeg = frame.jpeg if frame is not None else b""
-            redacted_count = 0
             named_count = sum(1 for e in elements if (e.get("title") or "").strip())
             primary_spec = self._active_provider or cfg.provider
             vendor_now, _ = split_provider(primary_spec)
 
             if frame is not None:
-                if named_count < 15:
+                if named_count < 15 and vendor_now != "fake":
                     try:
                         ocr_els = ocr_frame_to_elements(frame, include_words=False)
                     except Exception:
                         ocr_els = []
-                # Redact visible API keys/tokens before sending to any cloud VLM
                 upload_frame = frame
                 if vendor_now not in ("fake", "ollama", "lmstudio", "vllm", "local"):
                     try:
@@ -806,7 +658,7 @@ class ZeroEngine:
 
             self.on_event({"type": "computer.label.updated", "data": {"label": "Working"}})
 
-            # 5) Execute commands with perceptual MAD verify + auto-retry!
+            # 5) Execute commands with SAFE perceptual MAD verify + retry
             for raw_line in commands:
                 if self._is_cancelled():
                     self.on_event({"type": "computer.label.updated", "data": {"label": "Paused"}})
@@ -815,8 +667,14 @@ class ZeroEngine:
                 line, first_pt, tail = _convert_command_coords(raw_line, coord_space, frame)
                 verb, args = parse_command_line(line)
                 source = "cmd"
+                el_role = ""
                 if args and args[0].startswith("#"):
                     source = f"UIA {args[0]}"
+                    try:
+                        entry_info = self.uia.get_element(int(args[0][1:]))
+                        el_role = entry_info.role if entry_info else ""
+                    except Exception:
+                        pass
                 elif first_pt is not None and frame is not None:
                     source = "norm-grid" if coord_space == "norm1000" else "px-grid"
                     if verb in ("click", "double", "move") and mode != "guide":
@@ -826,8 +684,9 @@ class ZeroEngine:
                             line = " ".join([verb, str(int(round(rfx))), str(int(round(rfy))), *tail])
                             source = "zoom-3x"
 
-                # Prompt-injection safety gate: force confirmation for sensitive shell/destructive commands
-                if (cfg.confirmations or _SENSITIVE_ACTION_RE.search(line)) and (not cfg.autonomous_mode or re.search(r"\b(powershell|cmd\.exe|regedit|format|rm -rf)\b", line, re.I)):
+                if (cfg.confirmations or _SENSITIVE_ACTION_RE.search(line)) and (
+                    not cfg.autonomous_mode or re.search(r"\b(powershell|cmd\.exe|regedit|format|rm -rf)\b", line, re.I)
+                ):
                     if _SENSITIVE_ACTION_RE.search(line):
                         self.on_event({"type": "computer.label.updated", "data": {"label": "Waiting for you"}})
                         if not self._request_confirm(f"Run sensitive action: {line}", cfg.confirm_timeout_s):
@@ -850,7 +709,7 @@ class ZeroEngine:
                 should_verify = (
                     cfg.verify_actions
                     and mode == "drive"
-                    and verb in ("click", "double")
+                    and verb in ("click", "double", "type")
                     and split_provider(used_provider)[0] != "fake"
                 )
                 if should_verify:
@@ -864,13 +723,14 @@ class ZeroEngine:
                     cfg.dry_run_ghost_preview,
                 )
 
-                # If single-click produced no visual change, retry once as double-click (common Explorer miss!)
                 verified_change = True
                 if should_verify and res.get("ok") and before_thumb:
-                    time.sleep(0.28)
+                    time.sleep(0.26)
                     after_thumb = fast_screen_thumb()
-                    verified_change = screen_changed(before_thumb, after_thumb, threshold=1.2)
-                    if not verified_change and verb == "click" and not self._is_cancelled():
+                    thresh = 0.35 if verb == "type" else 1.2
+                    verified_change = screen_changed(before_thumb, after_thumb, threshold=thresh)
+                    # SAFE gate: only retry click -> double on Explorer/Desktop items!
+                    if not verified_change and should_retry_as_double(verb, active_exe, el_role) and not self._is_cancelled():
                         retry_line = re.sub(r"^click\b", "double", line, count=1)
                         res2 = self.executor.execute(
                             {**item, "cmd_id": "cmd_" + uuid.uuid4().hex[:10], "line": retry_line},

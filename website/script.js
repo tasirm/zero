@@ -189,12 +189,12 @@ python -m venv .venv
   "mcpServers": {
     "zero": {
       "command": "C:\\\\path\\\\to\\\\zero\\\\.venv\\\\Scripts\\\\python.exe",
-      "args": ["-m", "zero_app.igris_mcp"]
+      "args": ["-m", "zero_app.zero_mcp"]
     }
   }
 }`,
   test: `.\\.venv\\Scripts\\python.exe -m pytest -v
-# 27 passed`,
+.\\.venv\\Scripts\\python.exe scripts\\bench_grounding.py`,
 };
 const codeBlock = document.getElementById("codeBlock");
 document.querySelectorAll(".ctab").forEach((tab) => {

@@ -13,8 +13,12 @@ def test_mcp_server_initialize_and_tools():
 
     tl = handle_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     names = {t["name"] for t in tl["result"]["tools"]}
-    assert {"igris_observe", "igris_open_app", "igris_click_ui", "igris_ocr_screen", "igris_system_health"}.issubset(names)
+    assert {
+        "zero_observe", "zero_screen_map", "zero_ocr_offline", "zero_locate_element",
+        "zero_open_app", "zero_click_ui", "zero_ocr_screen", "zero_system_health",
+    }.issubset(names)
 
+    # Legacy igris_* tool calls still route cleanly via alias map
     call = handle_rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "igris_system_health", "arguments": {}}})
     assert "RAM:" in call["result"]["content"][0]["text"]
 

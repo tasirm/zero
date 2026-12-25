@@ -55,6 +55,7 @@ from .voice import AlwaysListener, MicRecorder, transcribe_wav_gemini, transcrib
 from .win_platform import (
     DriveInput,
     SafetyHookThread,
+    find_active_popup_hwnd,
     find_target_windows,
     focus_window,
     frontmost_window,
@@ -74,6 +75,7 @@ class Bridge(QObject):
     escape_twice = Signal()
     takeover = Signal()
     toggle_popover = Signal()
+    toggle_map = Signal()
     talk_down = Signal()
     talk_up = Signal()
     mic_auto_stop = Signal()
@@ -219,13 +221,14 @@ class ZeroController:
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
 
-        # Global Windows Hooks (Esc×2, takeover, push-to-talk, toggle popover)
+        # Global Windows Hooks (Esc×2, takeover, push-to-talk, toggle popover, Screen Map)
         self.hooks = SafetyHookThread(
             on_escape_twice=lambda: self.bridge.escape_twice.emit(),
             on_takeover=lambda: self.bridge.takeover.emit(),
             on_toggle_popover=lambda: self.bridge.toggle_popover.emit(),
             on_talk_down=lambda: self.bridge.talk_down.emit(),
             on_talk_up=lambda: self.bridge.talk_up.emit(),
+            on_toggle_map=lambda: self.bridge.toggle_map.emit(),
             talk_hotkey=self.cfg.talk_hotkey,
             toggle_hotkey=self.cfg.toggle_popover_hotkey,
         )
@@ -241,6 +244,7 @@ class ZeroController:
         self.bridge.escape_twice.connect(self.stop_all)
         self.bridge.takeover.connect(self._handle_takeover)
         self.bridge.toggle_popover.connect(self.toggle_popover_visible)
+        self.bridge.toggle_map.connect(self.inspect_screen_map)
         self.bridge.talk_down.connect(self._start_mic)
         self.bridge.talk_up.connect(self._stop_mic_and_transcribe)
         self.bridge.mic_auto_stop.connect(self._stop_mic_and_transcribe)
@@ -683,6 +687,14 @@ class ZeroController:
         if self._last_located and low_txt in (
             "open it", "click it", "double click it", "double-click it", "press it", "right click it", "select it",
         ):
+            fg_now = frontmost_window()
+            cur_hwnd = (fg_now.hwnd if fg_now and fg_now.pid != os.getpid() and fg_now.hwnd else 0) or self._last_user_hwnd
+            age_s = time.monotonic() - float(self._last_located.get("ts", 0.0))
+            loc_hwnd = int(self._last_located.get("hwnd", 0))
+            if age_s > 60.0 or (loc_hwnd and cur_hwnd and cur_hwnd != loc_hwnd):
+                self._last_located = None
+                self.popover.add_step("↻ Previous highlighted target expired — locate it again first.", "#F5A623")
+                return
             loc = self._last_located
             cx, cy = int(loc["cx"]), int(loc["cy"])
             is_right = "right" in low_txt
@@ -702,6 +714,15 @@ class ZeroController:
             elif self.cfg.mode == "dry-run":
                 self.overlay.handle_overlay_event({"kind": "ghost_click", "x": cx, "y": cy, "label": loc["name"]})
                 self.popover.add_step(f"Dry-run: would act on '{loc['name']}' @ ({cx}, {cy})", "#5B8CFF")
+                return
+
+        # 0.89) ZERO-API EXPLORER CONTEXT SHORTCUTS
+        if low_txt in (
+            "open terminal here", "open powershell here", "open cmd here",
+            "open in vs code", "open in vscode", "open folder in vs code", "open folder in vscode",
+            "copy folder path", "copy current folder path", "copy path",
+        ):
+            if self._run_explorer_shortcut(low_txt, text):
                 return
 
         # 0.9) LIVE SCREEN MAP INSPECTOR: "inspect screen" / "show screen map" / "what can you see"
@@ -892,10 +913,67 @@ class ZeroController:
         else:
             self._start_mic()
 
-    def _draw_point_guide(self, name: str, rect: tuple[int, int, int, int], source: str, color: str = "#34D399") -> None:
+    def _run_explorer_shortcut(self, low_txt: str, orig_text: str) -> bool:
+        """Zero-API Explorer shortcuts: terminal here, open in VS Code, copy folder path."""
+        import shutil
+        import subprocess
+        from .screen_map import detect_explorer_folder_path
+
+        fg = frontmost_window()
+        target_hwnd = (fg.hwnd if fg and fg.pid != os.getpid() and fg.hwnd else 0) or self._last_user_hwnd
+        folder = detect_explorer_folder_path(target_hwnd) if target_hwnd else ""
+        if not folder or not os.path.isdir(folder):
+            if low_txt == "copy path":
+                return False  # let non-Explorer "copy path" fall through
+            self.popover.add_step("Open a File Explorer folder first to use this shortcut.", "#F5A623")
+            return True
+
+        self.popover.set_task_title(orig_text)
+        if "copy" in low_txt:
+            self.qt_app.clipboard().setText(folder)
+            self.popover.add_step(f"📋 Copied folder path: {folder} · 0 API", "#34C77B")
+            self.quota.record_request(self._active_provider, instant=True)
+            self._refresh_quota_ui()
+            append_history({"mode": self.cfg.mode, "line": f'copy "{folder}"', "text": orig_text, "source": "explorer", "status": "ok"})
+            return True
+
+        if "vs code" in low_txt or "vscode" in low_txt:
+            code_bin = shutil.which("code") or shutil.which("code.cmd")
+            if not code_bin:
+                self.popover.add_step("VS Code CLI ('code') was not found on PATH.", "#F5A623")
+                return True
+            subprocess.Popen([code_bin, folder], cwd=folder, shell=False)
+            self.popover.add_step(f"⚡ Opened VS Code in {folder} · 0 API", "#34C77B")
+        else:
+            if "cmd" in low_txt:
+                subprocess.Popen(["cmd.exe"], cwd=folder, shell=False)
+            elif "powershell" in low_txt:
+                subprocess.Popen(["powershell.exe", "-NoExit"], cwd=folder, shell=False)
+            else:
+                wt_bin = shutil.which("wt") or shutil.which("wt.exe")
+                if wt_bin:
+                    subprocess.Popen([wt_bin, "-d", folder], shell=False)
+                else:
+                    subprocess.Popen(["powershell.exe", "-NoExit"], cwd=folder, shell=False)
+            self.popover.add_step(f"⚡ Opened terminal in {folder} · 0 API", "#34C77B")
+
+        self.quota.record_request(self._active_provider, instant=True)
+        self._refresh_quota_ui()
+        append_history({"mode": self.cfg.mode, "line": f'shortcut "{folder}"', "text": orig_text, "source": "explorer", "status": "ok"})
+        return True
+
+    def _draw_point_guide(self, name: str, rect: tuple[int, int, int, int], source: str, color: str = "#34D399", target_hwnd: int = 0) -> None:
         cx = (rect[0] + rect[2]) // 2 + int(self.cfg.pointer_offset_x)
         cy = (rect[1] + rect[3]) // 2 + int(self.cfg.pointer_offset_y)
-        self._last_located = {"name": name, "rect": rect, "cx": cx, "cy": cy, "source": source}
+        self._last_located = {
+            "name": name,
+            "rect": rect,
+            "cx": cx,
+            "cy": cy,
+            "source": source,
+            "ts": time.monotonic(),
+            "hwnd": int(target_hwnd or self._last_user_hwnd or 0),
+        }
         self.memory.record(f"locate {name}", f"Found {name} @ ({cx},{cy}) via {source}")
         _, _, sw, sh = primary_screen_rect()
         start_x = sw // 2
@@ -916,18 +994,18 @@ class ZeroController:
         if target_hwnd:
             hit_u = self.uia.find_element_by_name(target_hwnd, clean_q)
             if hit_u:
-                self._draw_point_guide(hit_u["name"], hit_u["rect"], f"UIA {hit_u['role']}", "#34D399")
+                self._draw_point_guide(hit_u["name"], hit_u["rect"], f"UIA {hit_u['role']}", "#34D399", target_hwnd=target_hwnd)
                 return True
 
         hit_d = self.uia.find_desktop_icon(clean_q)
         if hit_d:
-            self._draw_point_guide(hit_d["name"], hit_d["rect"], "Desktop", "#38BDF8")
+            self._draw_point_guide(hit_d["name"], hit_d["rect"], "Desktop", "#38BDF8", target_hwnd=target_hwnd)
             return True
 
         hit_tb = self.uia.find_taskbar_app(clean_q)
         if hit_tb:
             tb_name = hit_tb["name"].split(" - ")[0].strip()
-            self._draw_point_guide(tb_name, hit_tb["rect"], "Taskbar", "#38BDF8")
+            self._draw_point_guide(tb_name, hit_tb["rect"], "Taskbar", "#38BDF8", target_hwnd=target_hwnd)
             return True
 
         frame = self.capturer.grab("screen", "", self.cfg.frame_max_width, self.cfg.jpeg_quality, self.cfg.blackout_password_managers, force_send=True)
@@ -938,7 +1016,7 @@ class ZeroController:
             matches = match_elements(ocr_els, clean_q, min_score=55)
             if matches:
                 best = matches[0][1]
-                self._draw_point_guide(best.text[:48], best.rect, "OCR", "#D2F56A")
+                self._draw_point_guide(best.text[:48], best.rect, "OCR", "#D2F56A", target_hwnd=target_hwnd)
                 return True
         return False
 
@@ -949,7 +1027,11 @@ class ZeroController:
             return False
 
         fg = frontmost_window()
-        target_hwnd = (fg.hwnd if fg and fg.pid != os.getpid() and fg.hwnd else 0) or self._last_user_hwnd
+        target_hwnd = (
+            find_active_popup_hwnd()
+            or (fg.hwnd if fg and fg.pid != os.getpid() and fg.hwnd else 0)
+            or self._last_user_hwnd
+        )
 
         # Pass 0: current viewport
         if self._locate_single_pass(clean_q, target_hwnd):
@@ -985,12 +1067,17 @@ class ZeroController:
             )
 
             fg = frontmost_window()
-            target_hwnd = (fg.hwnd if fg and fg.pid != os.getpid() and fg.hwnd else 0) or self._last_user_hwnd
+            popup_hwnd = find_active_popup_hwnd()
+            target_hwnd = (
+                popup_hwnd
+                or (fg.hwnd if fg and fg.pid != os.getpid() and fg.hwnd else 0)
+                or self._last_user_hwnd
+            )
             frame = self.capturer.grab("screen", "", self.cfg.frame_max_width, self.cfg.jpeg_quality, self.cfg.blackout_password_managers, force_send=True)
             elements = build_scene_map(
                 self.uia, frame, active_hwnd=target_hwnd, include_desktop=True, include_taskbar=True, include_ocr=True
             )
-            folder = detect_explorer_folder_path(target_hwnd) if fg and "explorer" in (fg.exe or "").lower() else ""
+            folder = detect_explorer_folder_path(target_hwnd) if (not popup_hwnd and fg and "explorer" in (fg.exe or "").lower()) else ""
             summary = format_scene_summary(elements, active_folder=folder, max_per_group=10)
             self._last_reply_text = summary
             self.bridge.say_event.emit(summary)
@@ -1005,7 +1092,11 @@ class ZeroController:
             from .screen_map import build_scene_map
 
             fg = frontmost_window()
-            target_hwnd = (fg.hwnd if fg and fg.pid != os.getpid() and fg.hwnd else 0) or self._last_user_hwnd
+            target_hwnd = (
+                find_active_popup_hwnd()
+                or (fg.hwnd if fg and fg.pid != os.getpid() and fg.hwnd else 0)
+                or self._last_user_hwnd
+            )
             frame = self.capturer.grab("screen", "", self.cfg.frame_max_width, self.cfg.jpeg_quality, self.cfg.blackout_password_managers, force_send=True)
             elements = build_scene_map(
                 self.uia,
@@ -1391,8 +1482,14 @@ class ZeroController:
         # Remember last real (non-Zero) foreground window so we NEVER type into ourselves!
         fg = frontmost_window()
         if fg is not None and fg.pid != os.getpid() and fg.hwnd:
+            if fg.hwnd != self._last_user_hwnd and self._last_located:
+                loc_hwnd = int(self._last_located.get("hwnd", 0))
+                if loc_hwnd and loc_hwnd != fg.hwnd:
+                    self._last_located = None
             self._last_user_hwnd = fg.hwnd
             self.executor.last_user_hwnd = fg.hwnd
+        if self._last_located and (time.monotonic() - float(self._last_located.get("ts", 0.0))) > 60.0:
+            self._last_located = None
         # Poll clipboard history safely (#8)
         self.clipboard_mgr.poll_qt(self.qt_app.clipboard())
         # Smart Battery / Idle Power Guard (#25)

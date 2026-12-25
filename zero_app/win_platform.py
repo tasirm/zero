@@ -180,15 +180,6 @@ class WindowInfo:
     rect: tuple[int, int, int, int]  # left, top, right, bottom (physical px)
 
 
-def virtual_screen_rect() -> tuple[int, int, int, int]:
-    """Return (left, top, width, height) of the entire virtual desktop."""
-    left = user32.GetSystemMetrics(76)
-    top = user32.GetSystemMetrics(77)
-    width = user32.GetSystemMetrics(78)
-    height = user32.GetSystemMetrics(79)
-    return left, top, width, height
-
-
 def primary_screen_rect() -> tuple[int, int, int, int]:
     return 0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
 
@@ -204,6 +195,30 @@ def virtual_screen_rect() -> tuple[int, int, int, int]:
     if width <= 0 or height <= 0:
         return primary_screen_rect()
     return (left, top, width, height)
+
+
+def find_active_popup_hwnd() -> int:
+    """Return HWND of an open Win32 context menu (#32768) or active popup dialog owned by another app."""
+    if sys.platform != "win32" or user32 is None:
+        return 0
+    my_pid = os.getpid()
+    # 1. Classic Win32 context menu (#32768)
+    menu_hwnd = int(user32.FindWindowW("#32768", None) or 0)
+    if menu_hwnd and user32.IsWindowVisible(menu_hwnd):
+        pid = wt.DWORD(0)
+        user32.GetWindowThreadProcessId(menu_hwnd, ctypes.byref(pid))
+        if pid.value != my_pid:
+            return menu_hwnd
+    # 2. Owned popup window (Save As / Confirm / Flyout dialogs)
+    fg = user32.GetForegroundWindow()
+    if fg:
+        pid = wt.DWORD(0)
+        user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+        if pid.value != my_pid:
+            owner = int(user32.GetWindow(fg, 4) or 0)  # GW_OWNER = 4
+            if owner and user32.IsWindowVisible(fg):
+                return int(fg)
+    return 0
 
 
 def cursor_pos() -> tuple[int, int]:
@@ -633,16 +648,20 @@ class SafetyHookThread:
         on_toggle_popover: Optional[Callable[[], None]] = None,
         on_talk_down: Optional[Callable[[], None]] = None,
         on_talk_up: Optional[Callable[[], None]] = None,
+        on_toggle_map: Optional[Callable[[], None]] = None,
         talk_hotkey: str = "Ctrl+Space",
         toggle_hotkey: str = "Ctrl+Shift+Space",
+        map_hotkey: str = "Ctrl+Shift+M",
     ) -> None:
         self.on_escape_twice = on_escape_twice
         self.on_takeover = on_takeover
         self.on_toggle_popover = on_toggle_popover
         self.on_talk_down = on_talk_down
         self.on_talk_up = on_talk_up
+        self.on_toggle_map = on_toggle_map
         self.talk_hotkey = talk_hotkey
         self.toggle_hotkey = toggle_hotkey
+        self.map_hotkey = map_hotkey
 
         self.detect_takeover = False
         self.assistive_pointer = False
@@ -686,13 +705,15 @@ class SafetyHookThread:
         self._tid = kernel32.GetCurrentThreadId()
         talk_mods, talk_vk = parse_hotkey(self.talk_hotkey)
         tog_mods, tog_vk = parse_hotkey(self.toggle_hotkey)
+        map_mods, map_vk = parse_hotkey(self.map_hotkey)
 
         HK_TOGGLE = 1
         HK_TALK = 2
+        HK_MAP = 3
         # Set proper 64-bit ctypes signatures
         user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
         user32.RegisterHotKey.restype = wt.BOOL
-        user32.UnregisterHotKey.argtypes = [wt.HWND, ctypes.c_int]
+        user32.UnregisterHotKey.argtypes = [wt.HWND, wt.UINT]
         user32.UnregisterHotKey.restype = wt.BOOL
         user32.PeekMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT, wt.UINT]
         user32.PeekMessageW.restype = wt.BOOL
@@ -701,6 +722,8 @@ class SafetyHookThread:
             user32.RegisterHotKey(None, HK_TOGGLE, tog_mods, tog_vk)
         if talk_vk and (talk_mods, talk_vk) != (tog_mods, tog_vk):
             user32.RegisterHotKey(None, HK_TALK, talk_mods, talk_vk)
+        if map_vk and (map_mods, map_vk) not in ((tog_mods, tog_vk), (talk_mods, talk_vk)):
+            user32.RegisterHotKey(None, HK_MAP, map_mods, map_vk)
 
         msg = wt.MSG()
         try:
@@ -712,6 +735,8 @@ class SafetyHookThread:
                     if msg.message == WM_HOTKEY:
                         if msg.wParam == HK_TOGGLE and self.on_toggle_popover:
                             threading.Thread(target=self.on_toggle_popover, daemon=True).start()
+                        elif msg.wParam == HK_MAP and self.on_toggle_map:
+                            threading.Thread(target=self.on_toggle_map, daemon=True).start()
                         elif msg.wParam == HK_TALK and not self._talk_active and self.on_talk_down:
                             self._talk_active = True
                             threading.Thread(target=self.on_talk_down, daemon=True).start()
@@ -719,6 +744,7 @@ class SafetyHookThread:
         finally:
             user32.UnregisterHotKey(None, HK_TOGGLE)
             user32.UnregisterHotKey(None, HK_TALK)
+            user32.UnregisterHotKey(None, HK_MAP)
 
     def _poll_loop(self) -> None:
         if user32 is None:
@@ -804,8 +830,8 @@ def is_window_click_through(hwnd: int) -> bool:
 
 
 def exclude_from_capture(hwnd: int) -> bool:
-    """DeskDive feature (#1): Exclude window from screenshots/screen capture (WDA_EXCLUDEFROMCAPTURE = 0x11)
-    so Igris's Popover, Mini-Dock, Caption Bubble, and Guide Arrows are INVISIBLE to the AI."""
+    """Exclude window from screenshots/screen capture (WDA_EXCLUDEFROMCAPTURE = 0x11)
+    so Zero's Popover, Mini-Dock, Caption Bubble, and Guide Arrows are invisible to the AI."""
     if sys.platform != "win32" or not hwnd:
         return False
     WDA_EXCLUDEFROMCAPTURE = 0x00000011

@@ -32,8 +32,8 @@
         "codeRepository": "https://github.com/tasirm/zero",
         "applicationCategory": "UtilitiesApplication",
         "operatingSystem": "Windows 11, Windows 10",
-        "softwareVersion": "1.0.0",
-        "description": "Free open-source autonomous voice and screen AI agent for Windows 11 — an affordable $0 alternative to OpenAI Skydive and DeskDive with Hinglish understanding, multi-key API rotation, and capture-excluded HUD.",
+        "softwareVersion": "1.1.0",
+        "description": "Free open-source autonomous voice and screen AI agent for Windows 11 — an affordable $0 alternative to OpenAI Skydive and DeskDive with 117 ms offline Windows OCR, interactive Screen Map overlay, 0.36 px mean grounding accuracy, OCR secret redaction, prompt-injection guard, cross-provider failover, and Hinglish understanding.",
         "author": {
           "@type": "Person",
           "name": "Tasir",
@@ -92,7 +92,7 @@
       <a class="brand" href="#top">
         <img src="assets/zero_icon.png" alt="Zero" class="brand-icon" />
         <span>Zero</span>
-        <span class="badge-ver">v1.0</span>
+        <span class="badge-ver">v1.1</span>
       </a>
       <nav class="nav-links">
         <a href="#how">How it works</a>
@@ -134,8 +134,8 @@
         </div>
         <div class="hero-stats">
           <div class="stat"><strong>$0</strong><span>Free-tier smart guard</span></div>
-          <div class="stat"><strong>0–1 px</strong><span>Calibrated UIA pointer</span></div>
-          <div class="stat"><strong>27/27</strong><span>Verified tests passing</span></div>
+          <div class="stat"><strong>0.36 px</strong><span>Mean grounding error</span></div>
+          <div class="stat"><strong>117 ms</strong><span>Warm offline WinRT OCR</span></div>
           <div class="stat"><strong>0x11</strong><span>HUD hidden from AI</span></div>
         </div>
       </div>
@@ -239,7 +239,7 @@
         <div class="pipe-step">
           <div class="pipe-num">03</div>
           <h3>See Cleanly</h3>
-          <p><code>WDA_EXCLUDEFROMCAPTURE</code> hides Zero’s own HUD, while password managers are blacked out before leaving your PC.</p>
+          <p><code>WDA_EXCLUDEFROMCAPTURE</code> hides Zero’s own HUD, offline OCR redacts visible API keys before upload, and <code>&lt;screen_data&gt;</code> blocks prompt injection.</p>
         </div>
         <div class="pipe-arrow">→</div>
         <div class="pipe-step">
@@ -281,34 +281,34 @@
       </div>
       <div class="feature-grid">
         <article class="fcard">
-          <div class="ficon">⚡</div>
-          <h3>Zero-API Instant Engine</h3>
-          <p>Open any app (Start Menu <code>.lnk</code> + typos), click UIA buttons by name, control media/volume/brightness, browser &amp; VS Code shortcuts — instant &amp; free.</p>
+          <div class="ficon">🗺️</div>
+          <h3>Interactive Screen Map &amp; 117 ms OCR</h3>
+          <p>Press <code>Ctrl+Shift+M</code> to inspect every UIA, Desktop, Taskbar, and offline <code>Windows.Media.Ocr</code> box across all monitors — click any box to copy exact pixel assertions.</p>
         </article>
         <article class="fcard">
-          <div class="ficon">🧭</div>
-          <h3>Curved Taskbar Guide Arrows</h3>
-          <p>Ask “how to open Edge” in Guide mode and Zero sweeps a glowing curved Bezier arrow right to the real Windows 11 taskbar icon with step badges.</p>
+          <div class="ficon">🎯</div>
+          <h3>0.36 px Grounding &amp; Zoom-3×</h3>
+          <p>Content-prioritized Set-of-Mark <code>#N</code> IDs, <code>0..1000</code> ruler grid, 3× zoom-crop refinement, popup-menu scanning, and safe Explorer-only auto-retry verification.</p>
+        </article>
+        <article class="fcard">
+          <div class="ficon">⚡</div>
+          <h3>Zero-API Instant &amp; Explorer Shortcuts</h3>
+          <p>Open any app or drive, run “open terminal here”, “open in VS Code”, “copy folder path”, auto-scroll to locate folders, and follow up instantly with “open it”.</p>
         </article>
         <article class="fcard">
           <div class="ficon">🎙️</div>
           <h3>Hands-Free Voice + Barge-In</h3>
-          <p>Always-listening mode with silence auto-send, natural Edge Neural TTS voices, live caption bubble, and mid-task voice interruption to redirect live.</p>
+          <p>Adaptive VAD always-listening mode with silence auto-send, natural Edge Neural TTS voices, live caption bubble, and mid-task voice interruption.</p>
         </article>
         <article class="fcard">
-          <div class="ficon">🔴</div>
-          <h3>Gemini Live Streaming</h3>
-          <p>Toggle <strong>Live</strong> in the popover to stream frames in a single bidirectional Gemini Live WebSocket session for Skydive-style responsiveness.</p>
-        </article>
-        <article class="fcard">
-          <div class="ficon">🪟</div>
-          <h3>Tiling, Workspaces &amp; Files</h3>
-          <p>Snap apps side-by-side, save &amp; restore full window layouts, find your latest PDF, organize Downloads with one-command undo, and set toast timers.</p>
+          <div class="ficon">🛡️</div>
+          <h3>OCR Secret Redaction &amp; Failover</h3>
+          <p>Redacts visible API keys before cloud upload, isolates OCR in untrusted <code>&lt;screen_data&gt;</code> tags, and fails over mid-task across Gemini, NVIDIA &amp; OpenRouter on 429.</p>
         </article>
         <article class="fcard">
           <div class="ficon">📱</div>
-          <h3>Mini-Dock &amp; Phone Remote</h3>
-          <p>Park the draggable translucent Mini-Dock at your screen edge — or trigger commands &amp; Emergency Stop from your phone over token-protected Wi-Fi.</p>
+          <h3>Mini-Dock, Standalone Engine &amp; Remote</h3>
+          <p>100% standalone native REST engine, draggable Mini-Dock, tiling/workspaces, and hardened token-protected phone remote with Emergency Stop.</p>
         </article>
       </div>
     </section>
@@ -365,7 +365,7 @@
             <tr><td><strong>Pointer Calibration</strong></td><td class="col-zero"><strong>0–1 px UIA</strong> + Test Crosshair</td><td>Built-in</td><td>Standard</td></tr>
             <tr><td><strong>HUD Excluded From Capture</strong></td><td class="col-zero">Yes (<code>WDA_EXCLUDEFROMCAPTURE</code>)</td><td>Yes</td><td>Yes</td></tr>
             <tr><td><strong>Zero-API Windows Actions</strong></td><td class="col-zero"><strong>Full suite</strong> (UIA, media, tiling, files)</td><td>No</td><td>Minimal</td></tr>
-            <tr><td><strong>MCP Server</strong></td><td class="col-zero">Yes (<code>igris_mcp</code>)</td><td>No</td><td>Yes (<code>deskdive mcp</code>)</td></tr>
+            <tr><td><strong>MCP Server</strong></td><td class="col-zero">Yes (<code>zero_mcp</code> + Screen Map &amp; OCR)</td><td>No</td><td>Yes (<code>deskdive mcp</code>)</td></tr>
             <tr><td><strong>Binary Size / Stack</strong></td><td class="col-zero">Python + PySide6 (~100 MB venv)</td><td>ChatGPT desktop app</td><td><strong>~15 MB Rust binary</strong></td></tr>
             <tr><td><strong>Platforms</strong></td><td class="col-zero">Windows 11 / 10</td><td>macOS &amp; Windows</td><td>Linux, macOS, Windows</td></tr>
           </tbody>
@@ -408,7 +408,7 @@
       <div class="section-head">
         <span class="kicker">Developer Ready</span>
         <h2>Connect Zero to Claude Code, Cursor &amp; Codex.</h2>
-        <p>Expose your desktop safely over stdio JSON-RPC with <code>igris_mcp</code>.</p>
+        <p>Expose your desktop, Screen Map, offline OCR, and element locator safely over stdio JSON-RPC with <code>zero_mcp</code>.</p>
       </div>
       <div class="code-card" id="start">
         <div class="code-tabs">

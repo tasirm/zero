@@ -16,6 +16,7 @@ from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
 from .screen_map import SceneElement
+from .win_platform import virtual_screen_rect
 
 _SOURCE_COLORS = {
     "uia": "#34D399",      # emerald
@@ -46,17 +47,17 @@ class ScreenMapOverlay(QWidget):
         self._elements = list(elements)
         self._hovered = None
         self._summary = summary
-        screen = QGuiApplication.primaryScreen()
-        if screen:
-            self.setGeometry(screen.geometry())
+        vx, vy, vw, vh = virtual_screen_rect()
+        self.setGeometry(vx, vy, vw, vh)
         self.show()
         self.raise_()
         self.activateWindow()
         self.update()
 
     def _hit_test(self, pos: QPoint) -> Optional[SceneElement]:
-        px, py = pos.x(), pos.y()
-        # Pick smallest containing box so nested buttons win over container panes
+        # Convert overlay-local coordinates into physical virtual-desktop coordinates
+        px = pos.x() + self.geometry().x()
+        py = pos.y() + self.geometry().y()
         hits = [
             el for el in self._elements
             if el.rect[0] <= px <= el.rect[2] and el.rect[1] <= py <= el.rect[3]
@@ -104,8 +105,9 @@ class ScreenMapOverlay(QWidget):
         font_hud = QFont("Segoe UI", 10, QFont.Weight.DemiBold)
         p.setFont(font_tag)
 
+        ox, oy = self.geometry().x(), self.geometry().y()
         for el in self._elements:
-            x1, y1, x2, y2 = el.rect
+            x1, y1, x2, y2 = el.rect[0] - ox, el.rect[1] - oy, el.rect[2] - ox, el.rect[3] - oy
             col = QColor(_SOURCE_COLORS.get(el.source, "#38BDF8"))
             is_hov = self._hovered is el
             pen = QPen(col, 2.5 if is_hov else 1.2)

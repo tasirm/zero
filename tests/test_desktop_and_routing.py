@@ -102,6 +102,7 @@ def test_desktop_action_minimizes_and_opens_exact_icon_without_api():
 
     with (
         patch("zero_app.win_platform.minimize_all_windows", side_effect=lambda **kw: calls.append(("minimize",)) or True),
+        patch("zero_app.uia_fast.scan_desktop_icons_fast", return_value=None),
         patch("zero_app.app.frontmost_window", return_value=SimpleNamespace(hwnd=100, exe="explorer.exe")),
         patch("zero_app.app.append_history", side_effect=lambda row: calls.append(("history", row.get("source")))),
     ):
@@ -147,6 +148,7 @@ def test_desktop_action_find_highlights_without_clicking():
 
     with (
         patch("zero_app.win_platform.minimize_all_windows", return_value=True),
+        patch("zero_app.uia_fast.scan_desktop_icons_fast", return_value=None),
         patch("zero_app.app.frontmost_window", return_value=SimpleNamespace(hwnd=100, exe="explorer.exe")),
     ):
         ok = ZeroController._execute_desktop_action(fake_self, "recycle bin", "find", "find recycle bin on desktop")

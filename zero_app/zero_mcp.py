@@ -139,6 +139,61 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["query"],
         },
     },
+    {
+        "name": "zero_list_windows",
+        "description": "List visible top-level Windows apps with hwnd, exe, title, pid, and physical pixel rect.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "zero_focus_window",
+        "description": "Focus, minimize, maximize, restore, or close a window by title/exe substring or hwnd (lazy VK_MENU unlock).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "hwnd": {"type": "integer"},
+                "action": {"type": "string", "enum": ["focus", "minimize", "maximize", "restore", "close"]},
+            },
+        },
+    },
+    {
+        "name": "zero_mouse_action",
+        "description": "Fast direct Win32 SendInput mouse action (move, click, double_click, right_click, drag, scroll) in physical desktop pixels.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["move", "click", "double_click", "right_click", "drag", "scroll"]},
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+                "to_x": {"type": "integer"},
+                "to_y": {"type": "integer"},
+                "dy": {"type": "integer"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "zero_keyboard_action",
+        "description": "Fast keyboard action: type_text (clipboard paste >6 chars), press_key, or hotkey (e.g. 'ctrl+t').",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["type_text", "press_key", "hotkey"]},
+                "text": {"type": "string"},
+                "key": {"type": "string"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "zero_speak",
+        "description": "Speak a short message aloud using local offline Windows SAPI5 TTS (zero API key, non-blocking).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        },
+    },
 ]
 
 # Accept legacy igris_* names cleanly so existing Claude/Cursor configs keep working!
@@ -301,6 +356,76 @@ def _handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         k = int(args.get("k") or 4)
         hits = LocalRAGStore().search(q, k=k)
         return {"content": [{"type": "text", "text": json.dumps({"query": q, "results": hits})}]}
+
+    if canonical == "zero_list_windows":
+        wins = list_visible_windows()
+        return {"content": [{"type": "text", "text": json.dumps({
+            "count": len(wins),
+            "windows": [{"hwnd": w.hwnd, "pid": w.pid, "exe": w.exe, "title": w.title, "rect": list(w.rect)} for w in wins],
+        })}]}
+
+    if canonical == "zero_focus_window":
+        import ctypes
+        from .win_platform import set_window_state
+
+        action = str(args.get("action") or "focus").lower()
+        hwnd = int(args.get("hwnd") or 0)
+        title_q = str(args.get("title") or "").strip()
+        if not hwnd and title_q:
+            hits = find_target_windows(title_q)
+            hwnd = hits[0].hwnd if hits else 0
+        if not hwnd:
+            return {"content": [{"type": "text", "text": "Window not found"}], "isError": True}
+        if action == "focus":
+            ok = focus_window(hwnd)
+        elif action == "close":
+            ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)
+            ok = True
+        else:
+            ok = set_window_state(hwnd, action)
+        return {"content": [{"type": "text", "text": f"{action} hwnd={hwnd} ok={ok}"}], "isError": not ok}
+
+    if canonical == "zero_mouse_action":
+        act = str(args.get("action") or "").lower()
+        x = int(args.get("x") or 0)
+        y = int(args.get("y") or 0)
+        if act == "move":
+            drive.move(x, y)
+        elif act == "click":
+            drive.click(x, y, button="left", count=1)
+        elif act == "double_click":
+            drive.click(x, y, button="left", count=2)
+        elif act == "right_click":
+            drive.click(x, y, button="right", count=1)
+        elif act == "drag":
+            drive.drag(x, y, int(args.get("to_x") or x), int(args.get("to_y") or y))
+        elif act == "scroll":
+            drive.scroll(x, y, dx=0, dy=int(args.get("dy") or -3))
+        else:
+            return {"content": [{"type": "text", "text": f"Unknown mouse action: {act}"}], "isError": True}
+        return {"content": [{"type": "text", "text": f"mouse {act} ({x},{y}) ok"}]}
+
+    if canonical == "zero_keyboard_action":
+        act = str(args.get("action") or "").lower()
+        if act == "type_text":
+            ok, err = drive.type_text(str(args.get("text") or ""))
+            return {"content": [{"type": "text", "text": "Typed" if ok else err}], "isError": not ok}
+        if act in ("press_key", "hotkey"):
+            combo = str(args.get("key") or args.get("text") or "").strip()
+            if not combo:
+                return {"content": [{"type": "text", "text": "Missing key"}], "isError": True}
+            drive.press(combo)
+            return {"content": [{"type": "text", "text": f"Pressed {combo}"}]}
+        return {"content": [{"type": "text", "text": f"Unknown keyboard action: {act}"}], "isError": True}
+
+    if canonical == "zero_speak":
+        from .voice import OfflineTTS
+
+        msg = str(args.get("text") or "").strip()
+        if not msg:
+            return {"content": [{"type": "text", "text": "Empty text"}], "isError": True}
+        OfflineTTS().speak(msg)
+        return {"content": [{"type": "text", "text": f"Speaking ({len(msg)} chars)"}]}
 
     return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
 

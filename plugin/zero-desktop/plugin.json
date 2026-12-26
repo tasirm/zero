@@ -1,0 +1,8 @@
+{
+  "name": "zero-desktop",
+  "version": "1.4.0",
+  "description": "Zero Desktop AI MCP plugin for Antigravity IDE — 19 fast Windows control, C# BFS UIA, WinRT OCR, Browser CDP, offline FTS5 RAG, and local SAPI5 TTS tools.",
+  "author": "Tasir (@tasirm)",
+  "homepage": "https://askzero.vercel.app",
+  "repository": "https://github.com/tasirm/zero"
+}

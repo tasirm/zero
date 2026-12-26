@@ -227,10 +227,32 @@ class AlwaysListener:
         self._buf: list[bytes] = []
         self.level: float = 0.0
         self.speaking_now: bool = False
+        self._tts_speaking: bool = False
+        self._echo_until: float = 0.0
 
     @property
     def is_running(self) -> bool:
         return self._running
+
+    @property
+    def is_echo_guarded(self) -> bool:
+        import time
+
+        return self._tts_speaking or time.monotonic() < self._echo_until
+
+    def set_speaking(self, speaking: bool, tail_ms: int = 450) -> None:
+        """Anti-echo guard (UpDive pattern): mute VAD while TTS speaks + 450 ms room-echo tail."""
+        import time
+
+        self._tts_speaking = bool(speaking)
+        if speaking:
+            self._in_speech = False
+            self.speaking_now = False
+            self._buf.clear()
+            self._prebuf.clear()
+            self._speech_frames = 0
+        else:
+            self._echo_until = time.monotonic() + max(0, int(tail_ms)) / 1000.0
 
     def set_muted(self, muted: bool) -> None:
         """Mute briefly while TTS speaks or mic button is used manually."""
@@ -256,8 +278,13 @@ class AlwaysListener:
         self._speech_frames = 0
 
         def _cb(indata, frames, time_info, status):
-            if not self._running or self._muted:
+            if not self._running or self._muted or self._tts_speaking or time.monotonic() < self._echo_until:
                 self.level = 0.0
+                if self._in_speech:
+                    self._in_speech = False
+                    self.speaking_now = False
+                    self._buf.clear()
+                    self._speech_frames = 0
                 return
             raw = bytes(indata)
             peak = 0

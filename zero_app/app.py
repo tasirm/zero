@@ -111,7 +111,7 @@ class ZeroController:
             silence_s=max(0.20, float(self.cfg.vad_silence_s)),
         )
         warm_stt_connection(enabled=(self.cfg.stt_backend == "gemini"))
-        self.tts = NeuralTTS(voice=self.cfg.neural_voice)
+        self.tts = NeuralTTS(voice=self.cfg.neural_voice, on_speaking_change=self.always_listener.set_speaking)
         self.clipboard_mgr = ClipboardManager()
         self.routines = RoutineStore()
         self.notes_timers = NotesAndTimers()
@@ -125,6 +125,7 @@ class ZeroController:
             capturer=self.capturer,
             on_text=lambda t: self.bridge.live_text.emit(t),
             on_state=lambda on, msg: self.bridge.live_state.emit(on, msg),
+            enable_audio_io=True,
         )
         self._task_busy = False
         self._last_power_mode = "normal"

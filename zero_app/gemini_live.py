@@ -6,9 +6,11 @@ using the encrypted Gemini multi-key pool for sub-second responses.
 
 from __future__ import annotations
 
+import array
 import asyncio
 import base64
 import json
+import queue
 import threading
 import time
 from typing import Callable, Optional
@@ -36,17 +38,28 @@ class GeminiLiveSession:
         on_state: Callable[[bool, str], None],
         model: str = LIVE_MODELS[0],
         on_tool_calls: Optional[Callable[[list[dict]], list[dict]]] = None,
+        enable_audio_io: bool = False,
     ) -> None:
         self.capturer = capturer
         self.on_text = on_text
         self.on_state = on_state
         self.on_tool_calls = on_tool_calls
+        self.enable_audio_io = enable_audio_io
         self.model = model
         self._running = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
         self._ws = None
         self._resume_handle: str = ""
+        self._play_queue: queue.Queue[bytes] = queue.Queue(maxsize=250)
+
+    def flush_audio_output(self) -> None:
+        """Instant barge-in audio flush when the user interrupts Gemini Live."""
+        while not self._play_queue.empty():
+            try:
+                self._play_queue.get_nowait()
+            except queue.Empty:
+                break
 
     @property
     def is_running(self) -> bool:
@@ -202,6 +215,59 @@ class GeminiLiveSession:
                     await asyncio.sleep(1.0)
 
             pump = asyncio.create_task(_frame_pump())
+            mic_pump = None
+            in_stream = None
+            out_stream = None
+            mic_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=60)
+            out_buf = bytearray()
+            if self.enable_audio_io and "native-audio" in self.model.lower():
+                try:
+                    import sounddevice as sd  # type: ignore
+
+                    loop = asyncio.get_running_loop()
+
+                    def _mic_cb(indata, _frames, _ti, _st):
+                        if not self._running:
+                            return
+                        pcm = bytes(indata)
+                        try:
+                            loop.call_soon_threadsafe(mic_q.put_nowait, pcm)
+                        except Exception:
+                            pass
+
+                    def _spk_cb(outdata, frames, _ti, _st):
+                        need = frames * 2
+                        while len(out_buf) < need:
+                            try:
+                                out_buf.extend(self._play_queue.get_nowait())
+                            except queue.Empty:
+                                break
+                        if len(out_buf) >= need:
+                            outdata[:] = bytes(out_buf[:need])
+                            del out_buf[:need]
+                        else:
+                            outdata[:] = b"\x00" * need
+
+                    in_stream = sd.RawInputStream(samplerate=16000, channels=1, dtype="int16", blocksize=1600, callback=_mic_cb)
+                    out_stream = sd.RawOutputStream(samplerate=24000, channels=1, dtype="int16", blocksize=1200, callback=_spk_cb)
+                    in_stream.start()
+                    out_stream.start()
+
+                    async def _mic_sender():
+                        while self._running:
+                            chunk = await mic_q.get()
+                            await ws.send(json.dumps({
+                                "realtimeInput": {
+                                    "mediaChunks": [{
+                                        "mimeType": "audio/pcm;rate=16000",
+                                        "data": base64.b64encode(chunk).decode("ascii"),
+                                    }]
+                                }
+                            }))
+
+                    mic_pump = asyncio.create_task(_mic_sender())
+                except Exception:
+                    pass
             try:
                 async for raw in ws:
                     if not self._running:
@@ -220,17 +286,36 @@ class GeminiLiveSession:
                         fresh = await asyncio.to_thread(self.capturer.grab, "screen", "", 960, 68, True, True)
                         self.send_tool_response(resps, fresh.jpeg if fresh is not None else b"")
                     sc = data.get("serverContent") or {}
+                    if sc.get("interrupted"):
+                        self.flush_audio_output()
+                        out_buf.clear()
                     out_tr = sc.get("outputTranscription") or {}
                     if out_tr.get("text"):
                         self.on_text(str(out_tr["text"]))
                     mt = sc.get("modelTurn") or {}
                     for part in mt.get("parts") or []:
+                        inline = part.get("inlineData") or {}
+                        if inline.get("data") and str(inline.get("mimeType", "")).startswith("audio/pcm"):
+                            try:
+                                self._play_queue.put_nowait(base64.b64decode(inline["data"]))
+                            except Exception:
+                                pass
                         txt = part.get("text")
                         if txt:
                             self.on_text(txt)
             finally:
-                pump.cancel()
-                try:
-                    await pump
-                except asyncio.CancelledError:
-                    pass
+                self.flush_audio_output()
+                for st in (in_stream, out_stream):
+                    if st is not None:
+                        try:
+                            st.stop()
+                            st.close()
+                        except Exception:
+                            pass
+                for task in (pump, mic_pump):
+                    if task is not None:
+                        task.cancel()
+                        try:
+                            await task
+                        except asyncio.CancelledError:
+                            pass

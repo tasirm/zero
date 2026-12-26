@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "zero": {
+      "command": "python",
+      "args": ["-m", "zero_app.zero_mcp"]
+    }
+  }
+}

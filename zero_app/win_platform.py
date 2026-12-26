@@ -440,10 +440,21 @@ def blackout_rects(img, rects: list[tuple[int, int, int, int]], origin_x: int = 
 
 
 def focus_window(hwnd: int) -> bool:
+    """Focus hwnd with zero extra delay on normal calls; lazy VK_MENU unlock only if blocked by Windows."""
+    if sys.platform != "win32" or user32 is None or not hwnd:
+        return False
     try:
-        if user32.IsIconic(hwnd):
-            user32.ShowWindow(hwnd, SW_RESTORE)
-        return bool(user32.SetForegroundWindow(hwnd))
+        h = int(hwnd)
+        if user32.IsIconic(h):
+            user32.ShowWindow(h, SW_RESTORE)
+        if user32.SetForegroundWindow(h) and int(user32.GetForegroundWindow() or 0) == h:
+            return True
+        # Lazy Alt-key foreground lock bypass (UpDive pattern — never runs when SetForegroundWindow succeeds!)
+        user32.keybd_event(0x12, 0, 0, 0)  # VK_MENU down
+        user32.keybd_event(0x12, 0, KEYEVENTF_KEYUP, 0)  # VK_MENU up
+        user32.BringWindowToTop(h)
+        user32.SetForegroundWindow(h)
+        return int(user32.GetForegroundWindow() or 0) == h
     except Exception:
         return False
 
@@ -962,10 +973,10 @@ class SafetyHookThread:
         while not self._stop.is_set():
             now = time.monotonic()
 
-            # 1) Esc×2 within 1.0s (polling — NEVER blocks keyboard!)
+            # 1) Single Esc while acting (instant stop), Esc×2 within 1.0s when idle (never blocks keyboard!)
             esc_down = bool(user32.GetAsyncKeyState(0x1B) & 0x8000)
             if esc_down and not self._esc_was_down:
-                if now - self._last_esc <= 1.0:
+                if self.detect_takeover or (now - self._last_esc <= 1.0):
                     self._last_esc = 0.0
                     threading.Thread(target=self.on_escape_twice, daemon=True).start()
                 else:

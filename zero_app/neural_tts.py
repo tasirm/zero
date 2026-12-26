@@ -19,13 +19,25 @@ DEFAULT_NEURAL_VOICE = "en-US-AriaNeural"
 class NeuralTTS:
     """Natural-sounding FREE speech synthesis with zero-delay stop & SAPI fallback."""
 
-    def __init__(self, voice: str = DEFAULT_NEURAL_VOICE) -> None:
+    def __init__(
+        self,
+        voice: str = DEFAULT_NEURAL_VOICE,
+        on_speaking_change: Optional[Callable[[bool], None]] = None,
+    ) -> None:
         self.voice = voice
+        self.on_speaking_change = on_speaking_change
         self._sapi = OfflineTTS()
         self._mci_alias: Optional[str] = None
         self._tmp_file: Optional[str] = None
         self._stop_evt = threading.Event()
         self._lock = threading.Lock()
+
+    def _notify_speaking(self, state: bool) -> None:
+        if self.on_speaking_change is not None:
+            try:
+                self.on_speaking_change(state)
+            except Exception:
+                pass
 
     def stop(self) -> None:
         self._stop_evt.set()
@@ -46,6 +58,7 @@ class NeuralTTS:
                 os.unlink(tmp)
             except Exception:
                 pass
+        self._notify_speaking(False)
 
     def speak(
         self,
@@ -61,9 +74,15 @@ class NeuralTTS:
             return
         self.stop()
         self._stop_evt.clear()
+        self._notify_speaking(True)
+
+        def _finish() -> None:
+            self._notify_speaking(False)
+            if on_done:
+                on_done()
 
         if not use_neural:
-            self._sapi.speak(clean, rate=rate, on_done=on_done)
+            self._sapi.speak(clean, rate=rate, on_done=_finish)
             return
 
         def _worker():
@@ -98,7 +117,7 @@ class NeuralTTS:
                         self._mci_alias = None
             except Exception:
                 if not self._stop_evt.is_set():
-                    self._sapi.speak(clean, rate=rate, on_done=on_done)
+                    self._sapi.speak(clean, rate=rate, on_done=_finish)
                     return
             finally:
                 if tmp_path and os.path.exists(tmp_path):
@@ -109,7 +128,6 @@ class NeuralTTS:
                 with self._lock:
                     if self._tmp_file == tmp_path:
                         self._tmp_file = None
-                if on_done:
-                    on_done()
+                _finish()
 
         threading.Thread(target=_worker, name="ZeroNeuralTTS", daemon=True).start()

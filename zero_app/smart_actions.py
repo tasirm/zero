@@ -125,7 +125,25 @@ def universal_uia_click(
     if tb_hit and not focus_only:
         return True, f"taskbar:{tb_hit['name']}", tb_hit["rect"]
 
-    # 2. Scan active user window with self-healing retry
+    # 1.5. Fast Document-first C# UIA FindByName (~50-150 ms, hits Chrome/Edge/Gmail directly without CDP!)
+    try:
+        from .uia_fast import find_control_fast
+
+        hwnd_fast = target_hwnd
+        if not hwnd_fast:
+            fg_f = frontmost_window()
+            if fg_f and fg_f.pid != os.getpid():
+                hwnd_fast = fg_f.hwnd
+        if hwnd_fast:
+            hit_fast = find_control_fast(hwnd_fast, q, budget_ms=420)
+            if hit_fast and hit_fast.get("rect"):
+                rect_f = tuple(int(v) for v in hit_fast["rect"])
+                lbl_f = str(hit_fast.get("name") or target_name).strip()[:40]
+                return True, f"coord:{lbl_f}", rect_f
+    except Exception:
+        pass
+
+    # 2. Fallback: Python COM UIA scan with self-healing retry
     try:
         import uiautomation as auto  # type: ignore
     except Exception:
@@ -721,7 +739,7 @@ def try_smart_local_action(
         return True, model
 
     # ---------- Universal Zero-API UI Automation Clicker (#4) ----------
-    m_click = re.match(r"^(?:click|press|tap|focus)\s+(?:the\s+|on\s+)?(.+?)(?:\s+button|\s+tab|\s+link)?$", raw, re.I)
+    m_click = re.match(r"^(?:click|press|tap|focus)\s+(?:on\s+)?(?:the\s+)?(.+?)(?:\s+button|\s+tab|\s+link)?$", raw, re.I)
     if m_click and mode in ("drive", "guide", "dry-run"):
         target = m_click.group(1).strip(" ?.!'\"")
         # Avoid intercepting shortcut names like "press ctrl+t"

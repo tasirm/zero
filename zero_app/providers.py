@@ -131,6 +131,7 @@ def call_vision_provider(
     is_cancelled: Callable[[], bool],
     max_tokens: int = 512,
     use_tools: bool = False,
+    timeout_s: Optional[float] = None,
 ) -> tuple[str, str, int]:
     """Call a single provider across its encrypted key pool (optional native desktop tool-calling).
 
@@ -196,7 +197,7 @@ def call_vision_provider(
             else:
                 body["generationConfig"]["responseMimeType"] = "application/json"
             try:
-                r = client.post(url, params={"key": secret}, json=body, timeout=25.0)
+                r = client.post(url, params={"key": secret}, json=body, timeout=timeout_s or 25.0)
                 last_status = r.status_code
                 if r.status_code == 200:
                     if key_id != "env":
@@ -273,7 +274,8 @@ def call_vision_provider(
                 }]
                 body["tool_choice"] = {"type": "function", "function": {"name": "desktop"}}
             try:
-                r = client.post(url, headers=headers, json=body, timeout=45.0 if is_local else 28.0)
+                req_timeout = timeout_s if timeout_s is not None else (45.0 if is_local else 28.0)
+                r = client.post(url, headers=headers, json=body, timeout=req_timeout)
                 last_status = r.status_code
                 if r.status_code == 200:
                     if key_id not in ("env", "local"):

@@ -672,17 +672,28 @@ class DriveInput:
         except Exception:
             return False
         saved_text: Optional[str] = None
-        try:
-            win32clipboard.OpenClipboard()
+        opened = False
+        for _attempt in range(2):
             try:
-                if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
-                    saved_text = str(win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT))
-                win32clipboard.EmptyClipboard()
-                win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text)
-            finally:
-                win32clipboard.CloseClipboard()
+                win32clipboard.OpenClipboard()
+                opened = True
+                break
+            except Exception:
+                time.sleep(0.015)
+        if not opened:
+            return False
+        try:
+            if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
+                saved_text = str(win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT))
+            win32clipboard.EmptyClipboard()
+            win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text)
         except Exception:
             return False
+        finally:
+            try:
+                win32clipboard.CloseClipboard()
+            except Exception:
+                pass
 
         if check_hwnd and user32 is not None and int(user32.GetForegroundWindow() or 0) != int(check_hwnd):
             return False
@@ -1209,7 +1220,7 @@ _GENERIC_APP_TOKENS = {
 }
 
 
-def open_url_in_browser(url: str, browser: str = "") -> tuple[bool, str]:
+def open_url_in_browser(url: str, browser: str = "", new_tab: bool = False) -> tuple[bool, str]:
     """Open URL in the explicitly requested browser (or Windows default browser)."""
     import shutil
     import subprocess
@@ -1227,7 +1238,11 @@ def open_url_in_browser(url: str, browser: str = "") -> tuple[bool, str]:
         exe_path = _app_paths_exe(alias) or shutil.which(alias)
         if exe_path:
             try:
-                subprocess.Popen([exe_path, target_url], shell=False)
+                args = [exe_path, target_url]
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                si.wShowWindow = 1  # SW_SHOWNORMAL
+                subprocess.Popen(args, shell=False, startupinfo=si)
                 return True, alias
             except Exception:
                 pass

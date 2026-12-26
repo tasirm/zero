@@ -151,7 +151,7 @@ def switch_or_launch_app(
     if not ok:
         return False, info, "error"
     if verify_launch:
-        ver = verify_app_opened(query, before_hwnd=before_hwnd, timeout_s=1.8)
+        ver = verify_app_opened(query, before_hwnd=before_hwnd, timeout_s=0.75, poll_s=0.06)
         if ver is False:
             return True, f"{info} (opened — check foreground)", "launched"
     return True, info, "launched"

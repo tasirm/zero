@@ -51,8 +51,19 @@ def parse_tab_command(raw_text: str) -> Optional[dict[str, str]]:
         body,
     )
     body = re.sub(r"^(?:google chrome|(?:गूगल\s*)?क्रोम)\s+", "chrome ", body)
+    # Normalize "this chrome tab" / "other chrome tabs" / "all other edge tabs" -> "chrome this tab"
+    body = re.sub(
+        r"^(this|current|active|all\s+other|other|others|ye|yeh|is)\s+(?:google\s+|microsoft\s+)?(chrome|edge|brave|firefox|browser)\s+(?:(?:ka|ki|ke|mein|me)\s+)?(tabs?)$",
+        r"\2 \1 \3",
+        body,
+    )
+    body = re.sub(
+        r"^(?:google chrome|(?:गूगल\s*)?क्रोम)\s+",
+        "chrome ",
+        body,
+    )
     browser = ""
-    m_br = re.match(r"^(chrome|edge|brave|firefox|browser)\s+(?:(?:ka|ki|ke|mein|me|का|की|के|में)\s+)?", body)
+    m_br = re.match(r"^(?:(?:google|microsoft)\s+)?(chrome|edge|brave|firefox|browser)\s+(?:(?:ka|ki|ke|mein|me|का|की|के|में)\s+)?", body)
     if m_br:
         b = m_br.group(1)
         browser = "" if b == "browser" else b

@@ -206,6 +206,50 @@ def parse_local_intent(raw_text: str) -> Optional[LocalIntent]:
         return LocalIntent("switch_back", {})
 
     # Desktop-scoped commands: minimize all apps first, then find/open the asked item on desktop
+    if low in ("on desktop", "to desktop", "show desktop", "show the desktop", "go to desktop", "go to the desktop", "desktop"):
+        return LocalIntent("show_desktop", {})
+
+    # Named website directory (Vox + Jiwa pattern — turns "Open Gmail in new tab" from 4.3s LLM -> ~20ms 0-API!)
+    _KNOWN_SITES: dict[str, str] = {
+        "gmail": "https://mail.google.com",
+        "g mail": "https://mail.google.com",
+        "youtube": "https://www.youtube.com",
+        "you tube": "https://www.youtube.com",
+        "google": "https://www.google.com",
+        "github": "https://github.com",
+        "git hub": "https://github.com",
+        "facebook": "https://www.facebook.com",
+        "reddit": "https://www.reddit.com",
+        "instagram": "https://www.instagram.com",
+        "twitter": "https://x.com",
+        "linkedin": "https://www.linkedin.com",
+        "chatgpt": "https://chatgpt.com",
+        "chat gpt": "https://chatgpt.com",
+        "gemini": "https://gemini.google.com",
+        "claude": "https://claude.ai",
+        "whatsapp web": "https://web.whatsapp.com",
+        "google maps": "https://maps.google.com",
+        "maps": "https://maps.google.com",
+        "google drive": "https://drive.google.com",
+        "drive": "https://drive.google.com",
+        "google docs": "https://docs.google.com",
+        "docs": "https://docs.google.com",
+        "google sheets": "https://sheets.google.com",
+        "sheets": "https://sheets.google.com",
+        "google calendar": "https://calendar.google.com",
+        "calendar": "https://calendar.google.com",
+        "google meet": "https://meet.google.com",
+        "meet": "https://meet.google.com",
+        "google news": "https://news.google.com",
+        "netflix": "https://www.netflix.com",
+        "spotify web": "https://open.spotify.com",
+        "amazon": "https://www.amazon.com",
+        "flipkart": "https://www.flipkart.com",
+        "stackoverflow": "https://stackoverflow.com",
+        "stack overflow": "https://stackoverflow.com",
+        "wikipedia": "https://www.wikipedia.org",
+    }
+
     _dt_verbs = r"(open|launch|start|run|find|locate|where\s+is|show\s+me|click|double[\s-]?click)"
     m_dt = (
         re.match(
@@ -229,12 +273,48 @@ def parse_local_intent(raw_text: str) -> Optional[LocalIntent]:
             action = "find" if verb_raw.startswith(("find", "locate", "where", "show")) else "open"
             return LocalIntent("desktop_action", {"action": action, "query": target_q})
 
+    # Fast local form/email field writer (handles Gmail To/Subject/Body + ASR typos like "il subject section right ...")
+    _FIELD_ALIASES: dict[str, list[str]] = {
+        "to": ["to recipients", "to", "recipients"],
+        "cc": ["cc recipients", "cc"],
+        "bcc": ["bcc recipients", "bcc"],
+        "subject": ["subject", "subject line"],
+        "body": ["message body", "body", "email body", "compose"],
+        "search": ["search", "search mail", "search box"],
+    }
+    _raw_clean = text.strip().rstrip(".")
+    m_fw = (
+        re.match(
+            r"^(?:in|il|on)\s+(?:the\s+)?(to|cc|bcc|subject|body|message\s+body|search)\s+(?:section|field|box|bar|line|area)\s+(?:write|right|type|enter|put)\s+(.+)$",
+            _raw_clean,
+            re.I,
+        )
+        or re.match(
+            r"^(?:write|right|type|enter|put)\s+(.+?)\s+(?:in|il|into|on)\s+(?:the\s+)?(to|cc|bcc|subject|body|message\s+body|search)(?:\s+(?:section|field|box|bar|line|area))?$",
+            _raw_clean,
+            re.I,
+        )
+    )
+    if m_fw:
+        g1, g2 = m_fw.group(1).strip(), m_fw.group(2).strip()
+        f_raw = g1.lower() if g1.lower() in ("to", "cc", "bcc", "subject", "body", "message body", "search") else g2.lower()
+        val_raw = g2 if f_raw == g1.lower() else g1
+        canon = "body" if "body" in f_raw else f_raw
+        val_clean = re.sub(r"^(?:an?\s+(?:email|message|mail)\s+saying\s+(?:that\s+)?|saying\s+(?:that\s+)?)", "", val_raw, flags=re.I).strip().strip('"').strip("'")
+        val_clean = re.sub(r"\s+(?:and|um|uh)$", "", val_clean, flags=re.I).strip()
+        # Defer open-ended generative drafting ("write a polite email about ...") to AI
+        is_generative = bool(re.match(r"^(?:an?\s+(?:email|message|reply|note|letter|paragraph)\s+(?:about|for|to|explaining)|something\s+about)\b", val_clean, re.I))
+        if val_clean and not is_generative and canon in _FIELD_ALIASES:
+            return LocalIntent("field_write", {"field": canon, "text": val_clean, "aliases": _FIELD_ALIASES[canon]})
+
     # Compound URL + browser / new-tab intents BEFORE standalone new_tab!
     # Matches: "facebook.com", "facebook.com in chrome", "open facebook.com in chrome",
-    # "open a new tab and open facebook.com", "open a new tab in chrome and open facebook.com",
-    # "open chrome and go to facebook.com"
+    # "open gmail in new tab", "open youtube in edge", "open a new tab and open gmail",
+    # "open a new tab in chrome and open facebook.com"
     _br_pat = r"(google\s+chrome|chrome|microsoft\s+edge|ms\s+edge|edge|brave|firefox)"
     _url_pat = r"(?:https?://)?([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|dev|ai|app|in|co|edu|gov|tv|me|gg|xyz|info|tech|cloud|site|online)(?:/\S*)?)"
+    _site_names_pat = "(" + "|".join(sorted((re.escape(k) for k in _KNOWN_SITES), key=len, reverse=True)) + ")"
+    _wants_new_tab = bool(re.search(r"\bnew\s+tab\b", low))
 
     m_url_full = (
         re.match(
@@ -259,7 +339,39 @@ def parse_local_intent(raw_text: str) -> Optional[LocalIntent]:
         browser = next((g.lower() for g in groups if g and "." not in g), "")
         if raw_dom:
             target_u = raw_dom if raw_dom.lower().startswith(("http://", "https://")) else f"https://{raw_dom}"
-            return LocalIntent("open_url", {"url": target_u, "browser": browser})
+            url_args: dict[str, Any] = {"url": target_u, "browser": browser}
+            if _wants_new_tab:
+                url_args["new_tab"] = True
+            return LocalIntent("open_url", url_args)
+
+    # Named websites ("open gmail", "open gmail in new tab", "open youtube in chrome", "open a new tab and open gmail")
+    m_site = (
+        re.match(
+            rf"^(?:open\s+(?:a\s+)?new\s+tab(?:\s+(?:in|on)\s+{_br_pat})?\s+and\s+(?:open|go\s+to|visit|navigate\s+to)\s+){_site_names_pat}(?:\s+(?:in|on)\s+{_br_pat})?$",
+            low,
+        )
+        or re.match(
+            rf"^(?:(?:open|switch\s+to)\s+{_br_pat}\s+and\s+)?(?:open|go\s+to|visit|navigate\s+to|launch)\s+(?:the\s+)?{_site_names_pat}(?:\s+(?:website|site))?(?:\s+(?:in|on)\s+(?:(?:a|the)\s+)?new\s+tab)?(?:\s+(?:in|on)\s+{_br_pat})?(?:\s+(?:in|on)\s+(?:(?:a|the)\s+)?new\s+tab)?$",
+            low,
+        )
+        or re.match(
+            rf"^{_site_names_pat}\s+(?:in|on)\s+(?:(?:a|the)\s+)?new\s+tab(?:\s+(?:in|on)\s+{_br_pat})?$",
+            low,
+        )
+        or re.match(
+            rf"^{_site_names_pat}\s+(?:in|on)\s+{_br_pat}$",
+            low,
+        )
+    )
+    if m_site:
+        groups = [g.strip().lower() for g in m_site.groups() if g]
+        site_key = next((g for g in groups if g in _KNOWN_SITES), "")
+        browser = next((g for g in groups if g not in _KNOWN_SITES), "")
+        if site_key:
+            site_args: dict[str, Any] = {"url": _KNOWN_SITES[site_key], "browser": browser}
+            if _wants_new_tab:
+                site_args["new_tab"] = True
+            return LocalIntent("open_url", site_args)
 
     # Direct new tab intent (strict browser list so it NEVER eats "chrome and open facebook.com"!)
     m_tab = re.match(rf"^(?:open\s+(?:a\s+)?)?new\s+tab(?:\s+(?:in|on)\s+{_br_pat})?$", low)

@@ -103,6 +103,7 @@ Rules:
 3. When no #N box matches, read coordinates carefully from the 0..1000 ruler grid and set "coord_space": "norm1000".
 4. In "guide" mode, NEVER emit click/double/type/press/drag/scroll — only point, highlight, circle, arrow, answer, or say.
 5. Include ALL steps for the user's request in one batch and set "done": true immediately whenever this batch finishes the request — do NOT request an extra round-trip just to return "done"!
+6. Tolerate minor voice transcription typos (e.g. "il" -> "in", "right" -> "write" when dictation refers to a field/section).
 """
 
 _ZOOM_REFINE_PROMPT = """You are refining a pointer click to exact pixel precision.
@@ -298,7 +299,14 @@ def should_retry_as_double(verb: str, active_exe: str, role: str = "") -> bool:
 
 def _provider_chain(primary: str, fallback: str, cfg: AppConfig) -> list[str]:
     chain: list[str] = []
-    for spec in (primary, fallback):
+    candidates: list[str] = [primary]
+    # Fast secondary Gemini model (prevents single 8.8s flash-lite tail spikes from jumping straight to slow free queues)
+    p_vendor, p_model = split_provider(primary)
+    if p_vendor == "gemini" and (p_model or "").lower() == "gemini-3.1-flash-lite" and cfg.auto_fallback_on_429:
+        candidates.append("gemini:gemini-3-flash-preview")
+    if fallback:
+        candidates.append(fallback)
+    for spec in candidates:
         s = (spec or "").strip()
         if not s or s in chain:
             continue
@@ -346,7 +354,32 @@ class ZeroEngine:
         self._worker: Optional[threading.Thread] = None
         self._confirm_lock = threading.Lock()
         self._pending_confirms: dict[str, tuple[threading.Event, list[bool]]] = {}
+        self._spec_lock = threading.Lock()
+        self._spec_frame: Optional[CapturedFrame] = None
+        self._spec_hwnd = 0
+        self._spec_ts = 0.0
         self._seq = 0
+
+    def stash_speculative_frame(self, frame: CapturedFrame, hwnd: int) -> None:
+        """Cache a screenshot grabbed while STT runs so Vision step 0 starts instantly."""
+        with self._spec_lock:
+            self._spec_frame = frame
+            self._spec_hwnd = int(hwnd or 0)
+            self._spec_ts = time.monotonic()
+
+    def consume_speculative_frame(self, hwnd: int, max_age_s: float = 3.5) -> Optional[CapturedFrame]:
+        with self._spec_lock:
+            fr = self._spec_frame
+            sh = self._spec_hwnd
+            ts = self._spec_ts
+            self._spec_frame = None
+            self._spec_hwnd = 0
+            self._spec_ts = 0.0
+        if fr is None or (time.monotonic() - ts) > max_age_s:
+            return None
+        if hwnd and sh and int(hwnd) != sh:
+            return None
+        return fr
 
     @property
     def is_running(self) -> bool:
@@ -577,15 +610,18 @@ class ZeroEngine:
         last_err = ""
         vendor_chk, _ = split_provider(primary_spec)
         use_tools = bool(cfg.fast_mode and vendor_chk not in ("fake", "ollama", "lmstudio", "custom", "vllm", "local"))
+        # Hedged Fast Mode timeout: cut off 8-9s cloud tail spikes when a fallback exists!
+        fast_timeout = 6.5 if (cfg.fast_mode and len(chain) > 1) else None
         for idx, spec in enumerate(chain):
             if self._is_cancelled():
                 return {}, "cancelled", spec
             vendor, _ = split_provider(spec)
             if vendor == "fake":
                 return _demo_reply(goal, frame, mode), "", spec
+            per_timeout = fast_timeout if vendor == "gemini" else (10.0 if (cfg.fast_mode and idx + 1 < len(chain)) else None)
             raw, err, status = call_vision_provider(
                 self._http, spec, _SYSTEM_PROMPT, prompt, annotated_jpeg, cfg, self._is_cancelled,
-                max_tokens=256 if cfg.fast_mode else 512, use_tools=use_tools,
+                max_tokens=256 if cfg.fast_mode else 512, use_tools=use_tools, timeout_s=per_timeout,
             )
             if not err:
                 if idx > 0:
@@ -687,7 +723,11 @@ class ZeroEngine:
             active_folder = ""
             dir_entries: list[str] = []
 
+            spec_frame = self.consume_speculative_frame(pre_ax_hwnd) if (step == 0 and scope == "screen") else None
+
             def _do_capture():
+                if spec_frame is not None:
+                    return spec_frame, 0.0
                 tc0 = time.monotonic()
                 fr = self.capturer.grab(
                     scope, cfg.target_app, max_w, cap_q,

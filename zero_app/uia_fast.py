@@ -270,6 +270,116 @@ public static class ZeroUIA {
     } catch { return "{\"found\":false}"; }
   }
 
+  static Condition InteractiveCondition() {
+    return new OrCondition(
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox),
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink),
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem),
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem),
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TreeItem),
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.CheckBox),
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton)
+    );
+  }
+
+  static string EscapeJson(string s) {
+    return (s ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", " ").Replace("\n", " ");
+  }
+
+  static int ScoreName(string nm, string q) {
+    if (nm == q) return 100;
+    if (nm.StartsWith(q)) return 82;
+    if (nm.Contains(q)) return 62;
+    var toks = q.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+    if (toks.Length >= 2) {
+      bool all = true;
+      foreach (var t in toks) {
+        if (t.Length >= 2 && !nm.Contains(t)) { all = false; break; }
+      }
+      if (all) return 48;
+    }
+    return 0;
+  }
+
+  // Targeted Document-first FindByName (borrowed from jiwa/gmail-probe.js + Windows-Use):
+  // Jumps directly into Chromium/Edge ControlType.Document so Gmail Compose/To/Subject/Body
+  // resolve in ~50-150 ms even WITHOUT --remote-debugging-port=9222!
+  public static string FindByNameJson(long targetHwnd, int selfPid, string rawQuery, int budgetMs) {
+    EnsureDpi();
+    string q = (rawQuery ?? "").Trim().ToLowerInvariant();
+    if (q.Length == 0) return "{\"found\":false}";
+    IntPtr hwnd = targetHwnd > 0 ? new IntPtr(targetHwnd) : GetForegroundWindow();
+    if (hwnd == IntPtr.Zero || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return "{\"found\":false}";
+    int pid = 0;
+    GetWindowThreadProcessId(hwnd, out pid);
+    if (pid <= 0 || pid == selfPid) return "{\"found\":false}";
+    AutomationElement root = null;
+    try { root = AutomationElement.FromHandle(hwnd); } catch { return "{\"found\":false}"; }
+    if (root == null) return "{\"found\":false}";
+
+    var sw = Stopwatch.StartNew();
+    int capMs = budgetMs > 0 ? budgetMs : 450;
+    var cache = new CacheRequest();
+    cache.Add(AutomationElement.ControlTypeProperty);
+    cache.Add(AutomationElement.NameProperty);
+    cache.Add(AutomationElement.BoundingRectangleProperty);
+    cache.Add(AutomationElement.IsOffscreenProperty);
+    cache.Add(AutomationElement.IsEnabledProperty);
+    cache.Add(AutomationElement.IsPasswordProperty);
+    cache.Add(AutomationElement.ProcessIdProperty);
+    cache.TreeScope = TreeScope.Element;
+
+    var scopes = new List<KeyValuePair<AutomationElement, string>>();
+    try {
+      var docCond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document);
+      var doc = root.FindFirst(TreeScope.Descendants, docCond);
+      if (doc != null) scopes.Add(new KeyValuePair<AutomationElement, string>(doc, "uia-doc"));
+    } catch {}
+    scopes.Add(new KeyValuePair<AutomationElement, string>(root, "uia-fast"));
+
+    var interCond = InteractiveCondition();
+    int bestScore = 0;
+    string bestRole = "", bestName = "", bestSrc = "uia-fast";
+    int bx1 = 0, by1 = 0, bx2 = 0, by2 = 0;
+
+    foreach (var scPair in scopes) {
+      if (sw.ElapsedMilliseconds >= capMs) break;
+      try {
+        using (cache.Activate()) {
+          var matches = scPair.Key.FindAll(TreeScope.Descendants, interCond);
+          int seen = 0;
+          foreach (AutomationElement el in matches) {
+            if (++seen > 450 || sw.ElapsedMilliseconds >= capMs) break;
+            var info = el.Cached;
+            if (info.ProcessId <= 0 || info.ProcessId == selfPid || !info.IsEnabled || info.IsOffscreen || info.IsPassword) continue;
+            var box = info.BoundingRectangle;
+            if (box.IsEmpty || box.Width < 6 || box.Height < 6) continue;
+            string nmOrig = (info.Name ?? "").Trim();
+            if (nmOrig.Length == 0 || nmOrig.Length > 120) continue;
+            int sc = ScoreName(nmOrig.ToLowerInvariant(), q);
+            if (sc > bestScore) {
+              bestScore = sc;
+              bestRole = RoleFor(info.ControlType) ?? "control";
+              bestName = nmOrig.Length > 80 ? nmOrig.Substring(0, 80) : nmOrig;
+              bestSrc = scPair.Value;
+              bx1 = (int)Math.Round(box.X); by1 = (int)Math.Round(box.Y);
+              bx2 = (int)Math.Round(box.X + box.Width); by2 = (int)Math.Round(box.Y + box.Height);
+              if (bestScore >= 100) break;
+            }
+          }
+        }
+      } catch {}
+      if (bestScore >= 100) break;
+    }
+
+    if (bestScore == 0) return "{\"found\":false}";
+    int cx = (bx1 + bx2) / 2, cy = (by1 + by2) / 2;
+    return "{\"found\":true,\"role\":\"" + bestRole + "\",\"name\":\"" + EscapeJson(bestName) + "\",\"source\":\"" + bestSrc + "\",\"score\":" + bestScore + ",\"rect\":[" + bx1 + "," + by1 + "," + bx2 + "," + by2 + "],\"cx\":" + cx + ",\"cy\":" + cy + "}";
+  }
+
   public static List<FastControl> Scan(long targetHwnd, int selfPid, int maxNodes, int maxItems, int budgetMs) {
     EnsureDpi();
     var outList = new List<FastControl>(64);
@@ -351,6 +461,54 @@ public static class ZeroUIA {
         }
       }
     }
+    // Fast-jump into web Document (Chrome/Edge/Electron) when BFS stopped inside outer window chrome
+    if (outList.Count < capItems && sw.ElapsedMilliseconds < (int)(capMs * 0.72)) {
+      int pageCount = 0;
+      double rootTop = 0;
+      try { rootTop = root.Current.BoundingRectangle.Top; } catch {}
+      foreach (var fc in outList) { if (fc.y1 > rootTop + 130) pageCount++; }
+      if (pageCount < 6) {
+        try {
+          var doc = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document));
+          if (doc != null) {
+            var docCache = new CacheRequest();
+            docCache.Add(AutomationElement.ControlTypeProperty);
+            docCache.Add(AutomationElement.NameProperty);
+            docCache.Add(AutomationElement.BoundingRectangleProperty);
+            docCache.Add(AutomationElement.IsOffscreenProperty);
+            docCache.Add(AutomationElement.IsEnabledProperty);
+            docCache.Add(AutomationElement.IsPasswordProperty);
+            docCache.Add(AutomationElement.ProcessIdProperty);
+            docCache.TreeScope = TreeScope.Element;
+            using (docCache.Activate()) {
+              var found = doc.FindAll(TreeScope.Descendants, InteractiveCondition());
+              int seen = 0;
+              foreach (AutomationElement el in found) {
+                if (++seen > 240 || outList.Count >= capItems || sw.ElapsedMilliseconds >= capMs) break;
+                var info = el.Cached;
+                if (info.ProcessId <= 0 || info.ProcessId == selfPid || !info.IsEnabled || info.IsOffscreen || info.IsPassword) continue;
+                string role = RoleFor(info.ControlType);
+                if (role == null) continue;
+                var box = info.BoundingRectangle;
+                if (box.IsEmpty || box.Width < 6 || box.Height < 6) continue;
+                string nm = (info.Name ?? "").Trim();
+                if (nm.Length == 0 || nm.Length > 96) continue;
+                outList.Add(new FastControl {
+                  role = role,
+                  name = nm,
+                  x1 = (int)Math.Round(box.X),
+                  y1 = (int)Math.Round(box.Y),
+                  x2 = (int)Math.Round(box.X + box.Width),
+                  y2 = (int)Math.Round(box.Y + box.Height),
+                  enabled = true,
+                  selected = null
+                });
+              }
+            }
+          }
+        } catch {}
+      }
+    }
     return outList;
   }
 }
@@ -377,6 +535,8 @@ while ($true) {
       $writer.WriteLine('{"ok":true,"tabs":' + [ZeroUIA]::BrowserTabsJson([long]$req.hwnd, [int]$req.selfPid) + '}')
     } elseif ($req.cmd -eq 'desktop_icons') {
       $writer.WriteLine('{"ok":true,"icons":' + [ZeroUIA]::DesktopIconsJson() + '}')
+    } elseif ($req.cmd -eq 'find') {
+      $writer.WriteLine([ZeroUIA]::FindByNameJson([long]$req.hwnd, [int]$req.selfPid, [string]$req.query, [int]$req.budgetMs))
     } elseif ($req.cmd -eq 'gmail_draft') {
       $writer.WriteLine([ZeroUIA]::GmailDraftJson([long]$req.hwnd, [int]$req.selfPid))
     } elseif ($req.cmd -eq 'scan') {
@@ -633,6 +793,25 @@ def scan_desktop_icons_fast() -> Optional[list[dict[str, Any]]]:
     if not resp or not resp.get("ok"):
         return None
     return list(resp.get("icons") or [])
+
+
+def find_control_fast(hwnd: int, query: str, budget_ms: int = 450) -> Optional[dict[str, Any]]:
+    """Find a control by name via Document-first C# UIA (~50-150 ms even without CDP 9222!)."""
+    if os.name != "nt" or not hwnd or not (query or "").strip():
+        return None
+    resp = _FAST_UIA._request(
+        {
+            "cmd": "find",
+            "hwnd": int(hwnd),
+            "selfPid": os.getpid(),
+            "query": str(query).strip(),
+            "budgetMs": int(budget_ms),
+        },
+        timeout_s=max(1.2, budget_ms / 1000.0 + 0.8),
+    )
+    if not resp or not resp.get("found"):
+        return None
+    return resp
 
 
 def probe_gmail_draft_fast(hwnd: int) -> Optional[dict[str, Any]]:

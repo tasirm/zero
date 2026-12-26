@@ -504,12 +504,55 @@ class ZeroController:
         msg = "⚡ Autonomous ON — acts instantly without asking" if enabled else "Safety confirmations ON"
         self.popover.add_step(msg, "#5B8CFF" if enabled else "#F5A623")
 
+    def _play_earcon(self, kind: str = "heard") -> None:
+        """Subtle non-blocking audio chime so voice users get instant acknowledgement (<10 ms)."""
+        if sys.platform != "win32" or getattr(self.tts, "is_speaking", False):
+            return
+
+        def _beep():
+            try:
+                import winsound
+
+                if kind == "heard":
+                    winsound.Beep(740, 45)
+                elif kind == "done":
+                    winsound.Beep(980, 40)
+            except Exception:
+                pass
+
+        threading.Thread(target=_beep, name="ZeroEarcon", daemon=True).start()
+
+    def _speculate_frame_async(self) -> None:
+        """Speculatively capture the active screen while STT runs (hides ~120-170 ms!)."""
+        if self.cfg.capture_scope != "screen" or not hasattr(self.client, "stash_speculative_frame"):
+            return
+
+        def _grab():
+            try:
+                fg_s = frontmost_window()
+                shwnd = fg_s.hwnd if fg_s and fg_s.pid != os.getpid() else self._last_user_hwnd
+                max_w = 0 if self.cfg.native_frame_capture else (min(self.cfg.frame_max_width, 896) if self.cfg.fast_mode else self.cfg.frame_max_width)
+                cap_q = min(self.cfg.jpeg_quality, 55) if self.cfg.fast_mode else self.cfg.jpeg_quality
+                fr = self.capturer.grab(
+                    "screen", "", max_w, cap_q,
+                    self.cfg.blackout_password_managers, force_send=True,
+                    blocked_apps=self.cfg.blocked_apps, auto_window_roi=self.cfg.auto_window_roi,
+                )
+                if fr is not None:
+                    self.client.stash_speculative_frame(fr, shwnd)
+            except Exception:
+                pass
+
+        threading.Thread(target=_grab, name="ZeroSpecCap", daemon=True).start()
+
     def _handle_always_utterance(self, wav_bytes: bytes) -> None:
         if self._transcribing or not wav_bytes:
             return
         self._transcribing = True
         self._last_wav_dur_s = wav_duration_seconds(wav_bytes)
         self.overlay.set_state("thinking", "Hearing you...")
+        self._play_earcon("heard")
+        self._speculate_frame_async()
 
         def _worker():
             try:
@@ -831,13 +874,27 @@ class ZeroController:
         # 0.894) RICH NATIVE BROWSER TAB CONTROL (English + Hinglish + Devanagari)
         tab_cmd = parse_tab_command(text)
         if tab_cmd and self.cfg.mode in ("drive", "background"):
-            fg_t = frontmost_window()
-            t_hwnd = (fg_t.hwnd if fg_t and fg_t.pid != os.getpid() and fg_t.hwnd else 0) or self._last_user_hwnd
+            t0_tab = time.monotonic()
+            want_br = str(tab_cmd.get("browser") or "").strip()
+            t_hwnd = 0
+            if want_br:
+                hits_br = find_target_windows(want_br)
+                if hits_br:
+                    t_hwnd = hits_br[0].hwnd
+                    if self.popover.isVisible():
+                        self.popover.hide()
+                    focus_window(t_hwnd)
+                    time.sleep(0.04)
+            if not t_hwnd:
+                fg_t = frontmost_window()
+                t_hwnd = (fg_t.hwnd if fg_t and fg_t.pid != os.getpid() and fg_t.hwnd else 0) or self._last_user_hwnd
             ok_t, msg_t = execute_tab_close(t_hwnd, tab_cmd, self.drive)
-            self.popover.add_step(f"🗂 {msg_t}" if ok_t else f"⚠ {msg_t}", "#34C77B" if ok_t else "#F5A623")
+            lat_tab = (time.monotonic() - t0_tab) * 1000.0
+            self.popover.add_step(f"🗂 {msg_t}  ({lat_tab:.0f} ms · 0 API)" if ok_t else f"⚠ {msg_t}", "#34C77B" if ok_t else "#F5A623")
             if ok_t:
                 self.quota.record_request(self._active_provider, instant=True)
                 self._refresh_quota_ui()
+                append_history({"mode": self.cfg.mode, "line": "press ctrl+w" if tab_cmd.get("target") == "current" else f"tab:{tab_cmd.get('target')}", "text": text, "latency_ms": round(lat_tab, 1), "source": "local-tab", "status": "ok"})
             return
 
         # 0.896) SWITCH BACK / PREVIOUS APP (0-API)
@@ -850,6 +907,64 @@ class ZeroController:
             self.drive.press("alt+tab")
             self.popover.add_step("⇄ Alt+Tab", "#34C77B")
             return
+
+        # 0.8965) BARE "SHOW DESKTOP" / "ON DESKTOP" (never burn a 3s Vision call on stray fragments!)
+        if intent and intent.kind == "show_desktop":
+            from .win_platform import minimize_all_windows
+
+            t0_sd = time.monotonic()
+            if self.popover.isVisible():
+                self.popover.hide()
+                time.sleep(0.02)
+            minimize_all_windows(exclude_pid=os.getpid(), wait_s=0.35)
+            lat_sd = (time.monotonic() - t0_sd) * 1000.0
+            self.popover.set_task_title(text)
+            self.popover.add_step(f"⚡ Showing desktop  ({lat_sd:.0f} ms · 0 API)", "#34C77B")
+            self.quota.record_request(self._active_provider, instant=True)
+            self._refresh_quota_ui()
+            append_history({"mode": self.cfg.mode, "line": "minimize_all", "text": text, "latency_ms": round(lat_sd, 1), "source": "local-desktop", "status": "ok"})
+            return
+
+        # 0.8968) FAST FORM / GMAIL FIELD WRITER ("In the subject section write resume.", "il subject section right ...") — 0 API!
+        if intent and intent.kind == "field_write" and self.cfg.mode == "drive":
+            from .uia_fast import find_control_fast
+
+            t0_fw = time.monotonic()
+            fg_fw = frontmost_window()
+            fw_hwnd = (fg_fw.hwnd if fg_fw and fg_fw.pid != os.getpid() and fg_fw.hwnd else 0) or self._last_user_hwnd
+            fw_text = str(intent.args.get("text") or "")
+            fw_field = str(intent.args.get("field") or "")
+            aliases = list(intent.args.get("aliases") or [fw_field])
+            hit_fw = None
+            if fw_hwnd and fw_text:
+                for alias in aliases:
+                    cand = find_control_fast(fw_hwnd, alias, budget_ms=350)
+                    if cand and cand.get("rect"):
+                        hit_fw = cand
+                        break
+            if hit_fw is not None:
+                fx_c, fy_c = int(hit_fw["cx"]), int(hit_fw["cy"])
+                if self.popover.isVisible():
+                    self.popover.hide()
+                    time.sleep(0.02)
+                focus_window(fw_hwnd)
+                self.drive.click(fx_c, fy_c)
+                time.sleep(0.05)
+                if is_secure_field_focused() is True:
+                    self.popover.add_step("🔒 Blocked typing into a password field for safety.", "#F5A623")
+                    return
+                ok_tp, err_tp = self.drive.type_text(fw_text, abort_fn=lambda: self._stop_requested, check_hwnd=fw_hwnd)
+                if ok_tp:
+                    lat_fw = (time.monotonic() - t0_fw) * 1000.0
+                    self.popover.set_task_title(text)
+                    self.popover.add_step(f"⚡ Wrote in '{hit_fw['name'][:24]}'  ({lat_fw:.0f} ms · 0 API)", "#34C77B")
+                    self.overlay.handle_overlay_event({"kind": "reticle", "x": fx_c, "y": fy_c, "label": fw_field, "color": "#34D399", "ttl_ms": 1600})
+                    self.quota.record_request(self._active_provider, instant=True)
+                    self._refresh_quota_ui()
+                    append_history({"mode": self.cfg.mode, "line": f'field:{fw_field} type [{len(fw_text)} chars]', "text": text, "latency_ms": round(lat_fw, 1), "sx": fx_c, "sy": fy_c, "source": hit_fw.get("source", "uia-fast"), "status": "ok"})
+                    return
+                self.popover.add_step(f"⏸ Typing stopped ({err_tp}).", "#F5A623")
+                return
 
         # 0.897) DESKTOP-SCOPED ACTIONS ("open X from desktop", "find X on desktop", "minimize all and open X")
         if intent and intent.kind == "desktop_action":
@@ -931,7 +1046,8 @@ class ZeroController:
                 except Exception:
                     pass
             t0 = time.monotonic()
-            _ok_u, used_browser = open_url_in_browser(target_url, target_browser)
+            wants_nt = bool(intent.args.get("new_tab"))
+            _ok_u, used_browser = open_url_in_browser(target_url, target_browser, new_tab=wants_nt)
             lat_ms = (time.monotonic() - t0) * 1000.0
             where = f" in {used_browser}" if used_browser and used_browser != "default" else ""
             self.popover.set_task_title(text)
@@ -1500,6 +1616,19 @@ class ZeroController:
                 pass
 
         if target_hwnd:
+            from .uia_fast import find_control_fast
+
+            hit_fast = find_control_fast(target_hwnd, clean_q, budget_ms=380)
+            if hit_fast and hit_fast.get("rect"):
+                self._draw_point_guide(
+                    str(hit_fast["name"]),
+                    tuple(int(v) for v in hit_fast["rect"]),
+                    f"{hit_fast.get('source', 'UIA')} {hit_fast.get('role', '')}".strip(),
+                    "#34D399",
+                    target_hwnd=target_hwnd,
+                    move_pointer=True,
+                )
+                return True
             hit_u = self.uia.find_element_by_name(target_hwnd, clean_q)
             if hit_u:
                 self._draw_point_guide(hit_u["name"], hit_u["rect"], f"UIA {hit_u['role']}", "#34D399", target_hwnd=target_hwnd)
@@ -1761,6 +1890,8 @@ class ZeroController:
             self.overlay.set_state("idle")
             return
         self.overlay.set_state("thinking", "Transcribing...")
+        self._play_earcon("heard")
+        self._speculate_frame_async()
 
         def _worker():
             asr_url = self.cfg.custom_asr_url

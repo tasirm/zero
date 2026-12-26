@@ -301,7 +301,7 @@ def test_browser_targeted_urls_compound_tab_url_and_no_nodejs_cmd_false_match():
         with patch("subprocess.Popen") as mock_popen:
             ok, used = open_url_in_browser("facebook.com", "chrome")
             assert ok is True and used == "chrome"
-            mock_popen.assert_called_once_with(
-                [r"C:\Program Files\Google\Chrome\Application\chrome.exe", "https://facebook.com"],
-                shell=False,
-            )
+            mock_popen.assert_called_once()
+            args_c, kwargs_c = mock_popen.call_args
+            assert args_c[0] == [r"C:\Program Files\Google\Chrome\Application\chrome.exe", "https://facebook.com"]
+            assert kwargs_c.get("shell") is False

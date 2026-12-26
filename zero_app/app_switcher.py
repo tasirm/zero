@@ -135,11 +135,11 @@ def switch_or_launch_app(
     query: str,
     verify_launch: bool = True,
 ) -> tuple[bool, str, str]:
-    """Focus already-open window when present; otherwise launch and optionally verify.
+    """Focus already-open window (including minimized ones!) when present; otherwise launch & verify.
 
     Returns (ok, display_info, action_kind['switched'|'launched'|'error']).
     """
-    wins = list_visible_windows()
+    wins = list_visible_windows(include_minimized=True)
     existing = find_existing_app_window(wins, query)
     if existing is not None:
         focus_window(existing.hwnd)

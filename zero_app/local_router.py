@@ -79,9 +79,39 @@ def is_followup_fresh(
     return True, "ok"
 
 
+_FILLER_PREFIX_RE = re.compile(
+    r"^(?:(?:hey|hi|ok|okay)\s+zero[,.\s]+|zero[,:\s]+|i\s+want\s+you\s+to\s+|(?:can|could|would)\s+you\s+|please\s+|just\s+|help\s+me\s+|tell\s+me\s+|to\s+)+",
+    re.I,
+)
+_POINTER_SUFFIX_RE = re.compile(
+    r"\s+(?:with|using|via|by)\s+(?:the\s+|a\s+|my\s+)?(?:pointer|cursor|mouse|arrow)$|\s+on\s+(?:the\s+|my\s+)?screen$",
+    re.I,
+)
+
+
+def strip_voice_fillers(raw_text: str) -> str:
+    """Strip common spoken filler prefixes ('hey zero', 'can you', 'to') for instant local routing."""
+    t = (raw_text or "").strip()
+    t = _FILLER_PREFIX_RE.sub("", t).strip()
+    return t
+
+
+def clean_locate_query(raw_query: str) -> str:
+    """Clean target phrases like 'the recycle bin with the pointer' -> 'recycle bin'."""
+    q = (raw_query or "").strip().strip(" ?.!'\"")
+    q = re.sub(r"^(?:the|my|a|an)\s+", "", q, flags=re.I).strip()
+    # Loop in case both 'on screen' and 'with the pointer' appear
+    for _ in range(2):
+        nq = _POINTER_SUFFIX_RE.sub("", q).strip()
+        if nq == q:
+            break
+        q = nq
+    return q.strip(" ?.!'\"")
+
+
 def parse_local_intent(raw_text: str) -> Optional[LocalIntent]:
     """Parse zero-API local desktop intents deterministically (returns None to defer to AI)."""
-    text = (raw_text or "").strip()
+    text = strip_voice_fillers(raw_text)
     if not text:
         return None
     low = text.lower().rstrip("?.!")

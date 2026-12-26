@@ -135,17 +135,21 @@ class CommandExecutor:
                     sx = (entry.rect[0] + entry.rect[2]) // 2 + int(self.pointer_offset_x)
                     sy = (entry.rect[1] + entry.rect[3]) // 2 + int(self.pointer_offset_y)
                     lbl = " ".join(args[1:]) if len(args) > 1 else entry.name
+                    if mode == "drive":
+                        self.drive.move(sx, sy)
                     self._emit_companion(sx, sy, lbl, ghost=False)
                     self.on_overlay({"kind": "highlight", "rect": entry.rect, "label": lbl, "ttl_ms": 4000})
                     self.on_overlay({"kind": "reticle", "x": sx, "y": sy, "label": lbl, "color": "#38BDF8", "ttl_ms": 4000})
-                    return ok()
+                    return ok(sx=sx, sy=sy)
             if len(args) >= 2:
                 try:
                     sx, sy = self._screen_pt(frame, float(args[0]), float(args[1]))
                     lbl = " ".join(args[2:])
+                    if mode == "drive":
+                        self.drive.move(sx, sy)
                     self._emit_companion(sx, sy, lbl, ghost=False)
                     self.on_overlay({"kind": "reticle", "x": sx, "y": sy, "label": lbl, "color": "#38BDF8", "ttl_ms": 4000})
-                    return ok()
+                    return ok(sx=sx, sy=sy)
                 except ValueError:
                     pass
             return ok()

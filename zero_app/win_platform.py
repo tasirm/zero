@@ -304,8 +304,15 @@ def _is_cloaked(hwnd: int) -> bool:
     return hr == 0 and cloaked.value != 0
 
 
-def list_visible_windows(exclude_pid: int | None = None) -> list[WindowInfo]:
-    """Enumerate visible top-level windows in Z-order (topmost first)."""
+def list_visible_windows(
+    exclude_pid: int | None = None,
+    include_minimized: bool = False,
+) -> list[WindowInfo]:
+    """Enumerate visible top-level windows in Z-order (topmost first).
+
+    Pass include_minimized=True when searching for already-running apps to restore
+    instead of spawning duplicate minimized windows.
+    """
     if user32 is None:
         return []
     result: list[WindowInfo] = []
@@ -313,7 +320,10 @@ def list_visible_windows(exclude_pid: int | None = None) -> list[WindowInfo]:
     WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
 
     def _cb(hwnd, _lp):
-        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        is_min = bool(user32.IsIconic(hwnd))
+        if is_min and not include_minimized:
             return True
         if _is_cloaked(hwnd):
             return True
@@ -326,7 +336,7 @@ def list_visible_windows(exclude_pid: int | None = None) -> list[WindowInfo]:
         if not title:
             return True
         rect = _window_rect(hwnd)
-        if rect[2] - rect[0] < 40 or rect[3] - rect[1] < 40:
+        if not is_min and (rect[2] - rect[0] < 40 or rect[3] - rect[1] < 40):
             return True
         pid = wt.DWORD(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
@@ -375,13 +385,13 @@ _WIN_ALIASES: dict[str, str] = {
 }
 
 
-def find_target_windows(target_app: str) -> list[WindowInfo]:
+def find_target_windows(target_app: str, include_minimized: bool = True) -> list[WindowInfo]:
     raw = (target_app or "").strip().lower().removesuffix(".exe")
     if not raw:
         return []
     compact = re.sub(r"[\s\-_]+", "", raw)
     alias = _WIN_ALIASES.get(compact, compact)
-    wins = list_visible_windows()
+    wins = list_visible_windows(include_minimized=include_minimized)
     matched = [
         w for w in wins
         if (exe_c := re.sub(r"[\s\-_]+", "", w.exe.lower().removesuffix(".exe"))) in (compact, alias)
@@ -1291,8 +1301,15 @@ def resolve_windows_app(query: str) -> Optional[str]:
     return None
 
 
+def prewarm_app_index() -> None:
+    """Warm the Start Menu shortcut cache in the background (Vox-style <1 ms app launch)."""
+    if sys.platform != "win32":
+        return
+    threading.Thread(target=_start_menu_shortcuts, name="ZeroAppIndexWarm", daemon=True).start()
+
+
 def launch_windows_app(query: str) -> tuple[bool, str]:
-    """Launch any installed Windows app, drive ('Local Disk D'), or folder. Returns (ok, display_or_error)."""
+    """Launch any installed Windows app, drive ('Local Disk D'), or folder visibly (SW_SHOWNORMAL)."""
     import subprocess
 
     target = resolve_windows_app(query)
@@ -1302,6 +1319,12 @@ def launch_windows_app(query: str) -> tuple[bool, str]:
         if target.startswith("shell:"):
             subprocess.Popen(["explorer.exe", target], shell=False)
             return True, "This PC"
+        if sys.platform == "win32" and target.lower().endswith(".exe") and os.path.exists(target):
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 1  # SW_SHOWNORMAL — never spawn minimized!
+            subprocess.Popen([target], shell=False, startupinfo=si)
+            return True, os.path.splitext(os.path.basename(target))[0]
         os.startfile(target)  # type: ignore[attr-defined]
         if re.match(r"^[A-Za-z]:\\?$", target):
             return True, f"Local Disk ({target[0].upper()}:)"

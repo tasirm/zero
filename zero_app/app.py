@@ -289,9 +289,11 @@ class ZeroController:
         try:
             from .screen_map import prewarm_ocr_worker
             from .uia_fast import prepare_fast_uia
+            from .win_platform import prewarm_app_index
 
             prepare_fast_uia()
             prewarm_ocr_worker()
+            prewarm_app_index()
         except Exception:
             pass
         if self.cfg.auto_start_brain:
@@ -1057,23 +1059,30 @@ class ZeroController:
             self.describe_screen_inventory()
             return
 
-        # 1) SMART VISUAL LOCATOR: "where is <folder/file/button/app>" / "locate <X>" / "how to open <app>"
-        #    Checks what is VISIBLY on screen FIRST (Active Window UIA -> Desktop -> Taskbar -> Offline OCR -> Auto-Scroll)
-        #    and NEVER hijacks folder/file lookups into Start -> Search!
-        guide_m = _re.search(r"(?:(how\s+to\s+(?:open|launch|start|find))|where\s+is|show\s+me|point\s+(?:to|at|on)|locate)\s+(.+)", text.strip(), _re.I)
+        # 1) POINTER-FIRST VISUAL LOCATOR ("show me recycle bin with pointer", "where is X", "locate X"):
+        #    Checks visible screen FIRST (points real Windows pointer + reticle!),
+        #    and if NOT visibly on screen, automatically falls back to Guide mode!
+        from .local_router import clean_locate_query, strip_voice_fillers
+
+        clean_spoken = strip_voice_fillers(text)
+        guide_m = _re.search(
+            r"(?:(how\s+to\s+(?:open|launch|start|find))|where\s+is|show\s+me(?:\s+where)?|point\s+(?:to|at|on)|locate)\s+(.+)",
+            clean_spoken,
+            _re.I,
+        )
         if guide_m:
             is_how_to = bool(guide_m.group(1))
-            app_query = guide_m.group(2).strip(" ?.!'\"")
-            if self._locate_visible_target(app_query, allow_start_fallback=is_how_to, allow_scroll=not is_how_to):
+            app_query = clean_locate_query(guide_m.group(2))
+            if app_query and self._locate_visible_target(app_query, allow_start_fallback=True, allow_scroll=not is_how_to):
                 self.popover.set_task_title(text)
                 self.popover.add_step(f"▶ {text}", "#F2F4F8")
                 self.quota.record_request(self._active_provider, instant=True)
                 self._refresh_quota_ui()
                 return
-            # Not found by local UIA/Desktop/Taskbar/OCR -> fall through cleanly to Vision AI!
+            # Not found by local layers or Start/Taskbar guide -> fall through cleanly to Vision AI in guide mode!
 
         # 2) SMART LOCAL APP OPEN (URLs & compound tab+URL already handled by intent.kind == "open_url"!)
-        open_m = _re.match(r"^(?:open|launch|start)\s+(.+)$", text.strip(), _re.I)
+        open_m = _re.match(r"^(?:open|launch|start)\s+(.+)$", clean_spoken, _re.I)
         if open_m and not _re.match(r"^(https?://|mailto:)", open_m.group(1).strip(), _re.I):
             app_query = open_m.group(1).strip(" ?.!'\"")
             self.popover.set_task_title(text)
@@ -1290,7 +1299,15 @@ class ZeroController:
         append_history({"mode": self.cfg.mode, "line": f'shortcut "{folder}"', "text": orig_text, "source": "explorer", "status": "ok"})
         return True
 
-    def _draw_point_guide(self, name: str, rect: tuple[int, int, int, int], source: str, color: str = "#34D399", target_hwnd: int = 0) -> None:
+    def _draw_point_guide(
+        self,
+        name: str,
+        rect: tuple[int, int, int, int],
+        source: str,
+        color: str = "#34D399",
+        target_hwnd: int = 0,
+        move_pointer: bool = True,
+    ) -> None:
         cx = (rect[0] + rect[2]) // 2 + int(self.cfg.pointer_offset_x)
         cy = (rect[1] + rect[3]) // 2 + int(self.cfg.pointer_offset_y)
         self._last_located = {
@@ -1303,6 +1320,14 @@ class ZeroController:
             "hwnd": int(target_hwnd or self._last_user_hwnd or 0),
         }
         self.memory.record(f"locate {name}", f"Found {name} @ ({cx},{cy}) via {source}")
+        # Move the real Windows pointer onto visible targets when requested (Drive mode!)
+        if move_pointer and getattr(self.cfg, "mode", "drive") == "drive":
+            try:
+                if hasattr(self, "hooks"):
+                    self.hooks.notify_synthetic_input(0.45)
+                self.drive.move(cx, cy)
+            except Exception:
+                pass
         mx, my, mw, mh = monitor_rect_for_window(target_hwnd) if target_hwnd else primary_screen_rect()
         start_x = mx + mw // 2
         start_y = my + max(140, mh // 2 - 40)
@@ -1480,9 +1505,51 @@ class ZeroController:
                 self._draw_point_guide(hit_u["name"], hit_u["rect"], f"UIA {hit_u['role']}", "#34D399", target_hwnd=target_hwnd)
                 return True
 
-        hit_d = self.uia.find_desktop_icon(clean_q)
+        # Desktop icon check via fast C# daemon (4.3x faster than Python COM!)
+        from .screen_map import score_text_match
+        from .uia_fast import scan_desktop_icons_fast
+        from .win_platform import is_desktop_foreground
+
+        desk_icons = scan_desktop_icons_fast()
+        if desk_icons is None:
+            desk_icons = self.uia.scan_desktop_icons()
+        hit_d = None
+        best_ds = 0
+        for item in desk_icons:
+            nm = str(item.get("name") or "")
+            stem = os.path.splitext(nm)[0]
+            sc = max(score_text_match(nm, clean_q), score_text_match(stem, clean_q))
+            if sc > best_ds and sc >= 55:
+                best_ds = sc
+                hit_d = {**item, "score": sc}
         if hit_d:
-            self._draw_point_guide(hit_d["name"], hit_d["rect"], "Desktop", "#38BDF8", target_hwnd=target_hwnd)
+            # Verify whether the icon is actually visible right now (not buried under an open window!)
+            dcx, dcy = int(hit_d["cx"]), int(hit_d["cy"])
+            is_visible_now = is_desktop_foreground()
+            if not is_visible_now and sys.platform == "win32":
+                try:
+                    import ctypes
+                    import ctypes.wintypes as wt
+
+                    hit_h = ctypes.windll.user32.WindowFromPoint(wt.POINT(dcx, dcy))
+                    if hit_h:
+                        root_h = int(ctypes.windll.user32.GetAncestor(hit_h, 2) or hit_h)
+                        cbuf = ctypes.create_unicode_buffer(64)
+                        ctypes.windll.user32.GetClassNameW(root_h, cbuf, 64)
+                        is_visible_now = cbuf.value in ("Progman", "WorkerW", "SysListView32")
+                except Exception:
+                    is_visible_now = False
+            if is_visible_now:
+                self._draw_point_guide(hit_d["name"], tuple(hit_d["rect"]), "Desktop", "#38BDF8", target_hwnd=target_hwnd, move_pointer=True)
+                return True
+            # Hidden behind another window -> use Guide instead of moving pointer onto the wrong window!
+            guide_msg = f'"{hit_d["name"]}" is on your Desktop behind this window. Say "open {hit_d["name"]} from desktop" or press Win+D.'
+            self.overlay.handle_overlay_event({"kind": "clear"})
+            self.overlay.handle_overlay_event({"kind": "answer", "label": guide_msg, "ttl_ms": 8000})
+            self.popover.add_step(f"🧭 Guide: {guide_msg}", "#F5A623")
+            self._last_reply_text = guide_msg
+            if self.cfg.speak_replies:
+                self.tts.speak(f"{hit_d['name']} is on your desktop behind this window.", rate=self.cfg.tts_rate)
             return True
 
         hit_tb = self.uia.find_taskbar_app(clean_q)

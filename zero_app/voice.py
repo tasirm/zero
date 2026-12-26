@@ -446,7 +446,7 @@ def transcribe_wav_gemini(
             return "", ""
         peak = max(abs(x) for x in samples)
         rms = math.sqrt(sum(x * x for x in samples[::4]) / max(1, len(samples[::4])))
-        if peak < 1000 or rms < 180:
+        if peak < 750 or rms < 120:
             return "", ""
     except Exception:
         pass

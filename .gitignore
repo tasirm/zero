@@ -22,3 +22,6 @@ config.json
 history.jsonl
 quota.json
 *.bak
+
+# Compiled local helper binaries (auto-built from source on Windows)
+zero_app/bin/*.exe

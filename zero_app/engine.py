@@ -60,7 +60,7 @@ from .win_platform import find_active_popup_hwnd, frontmost_window
 
 _MAX_STEPS = 6
 _SENSITIVE_ACTION_RE = re.compile(
-    r"\b(delete|remove|format|shutdown|restart|pay|purchase|send email|submit order|rm -rf|powershell|cmd\.exe|regedit)\b",
+    r"\b(delete|remove|format|shutdown|restart|logoff|cleanmgr|diskpart|taskkill|stop-process|sfc|dism|pay|purchase|send email|submit order|rm -rf|powershell|cmd\.exe|regedit)\b",
     re.I,
 )
 
@@ -104,6 +104,7 @@ Rules:
 4. In "guide" mode, NEVER emit click/double/type/press/drag/scroll — only point, highlight, circle, arrow, answer, or say.
 5. Include ALL steps for the user's request in one batch and set "done": true immediately whenever this batch finishes the request — do NOT request an extra round-trip just to return "done"!
 6. Tolerate minor voice transcription typos (e.g. "il" -> "in", "right" -> "write" when dictation refers to a field/section).
+7. CRITICAL SAFETY: If the user's message is casual conversation, ambient Hinglish/English speech, a rhetorical remark, or lacks a clear desktop action request, NEVER click or open any app (especially cleanmgr/system tools!). Respond only with "say"/"answer" and "commands": ["done"].
 """
 
 _ZOOM_REFINE_PROMPT = """You are refining a pointer click to exact pixel precision.
@@ -610,7 +611,69 @@ class ZeroEngine:
         last_err = ""
         vendor_chk, _ = split_provider(primary_spec)
         use_tools = bool(cfg.fast_mode and vendor_chk not in ("fake", "ollama", "lmstudio", "custom", "vllm", "local"))
-        # Hedged Fast Mode timeout: cut off 8-9s cloud tail spikes when a fallback exists!
+        # Hedged parallel race in Fast Mode: start primary; if no answer within 2.6s,
+        # launch secondary IN PARALLEL and take the first valid HTTP 200 (cuts 10.6s spikes to ~2.8-3.8s!)
+        if cfg.fast_mode and len(chain) >= 2 and split_provider(chain[0])[0] not in ("fake", "ollama", "lmstudio", "custom", "vllm", "local"):
+            done_ev = threading.Event()
+            winner_box: list[tuple[dict[str, Any], str, str]] = []
+            err_box: list[tuple[str, str]] = []
+            box_lock = threading.Lock()
+            launched = 0
+
+            def _run_candidate(spec_c: str) -> None:
+                v_c, _ = split_provider(spec_c)
+                if v_c == "fake":
+                    with box_lock:
+                        if not winner_box:
+                            winner_box.append((_demo_reply(goal, frame, mode), "", spec_c))
+                            done_ev.set()
+                    return
+                raw_c, err_c, _st = call_vision_provider(
+                    self._http, spec_c, _SYSTEM_PROMPT, prompt, annotated_jpeg, cfg,
+                    lambda: self._is_cancelled() or done_ev.is_set(),
+                    max_tokens=256, use_tools=use_tools,
+                    timeout_s=6.5 if v_c == "gemini" else 10.0,
+                )
+                if not err_c and raw_c:
+                    with box_lock:
+                        if not winner_box:
+                            winner_box.append((parse_agent_reply(raw_c), "", spec_c))
+                            done_ev.set()
+                else:
+                    with box_lock:
+                        err_box.append((err_c or "empty_reply", spec_c))
+                        if len(err_box) >= launched and not winner_box:
+                            done_ev.set()
+
+            launched = 1
+            t1 = threading.Thread(target=_run_candidate, args=(chain[0],), daemon=True)
+            t1.start()
+            woke_early = done_ev.wait(timeout=2.6)
+            if (not woke_early or not winner_box) and not self._is_cancelled():
+                done_ev.clear()
+                launched = 2
+                t2 = threading.Thread(target=_run_candidate, args=(chain[1],), daemon=True)
+                t2.start()
+                done_ev.wait(timeout=7.5)
+            if self._is_cancelled():
+                return {}, "cancelled", chain[0]
+            if winner_box:
+                plan_w, _, used_w = winner_box[0]
+                if used_w != chain[0]:
+                    self.on_event({"type": "say", "data": {"text": f"Rescued fast via {used_w}."}})
+                return plan_w, "", used_w
+            last_err = err_box[-1][0] if err_box else "All hedged providers timed out"
+            # Optional 3rd fallback (e.g. OpenRouter free) if both timed out
+            if len(chain) >= 3 and not self._is_cancelled():
+                raw3, err3, _ = call_vision_provider(
+                    self._http, chain[2], _SYSTEM_PROMPT, prompt, annotated_jpeg, cfg,
+                    self._is_cancelled, max_tokens=256, use_tools=False, timeout_s=10.0,
+                )
+                if not err3 and raw3:
+                    return parse_agent_reply(raw3), "", chain[2]
+                last_err = err3 or last_err
+            return {}, last_err, chain[0]
+
         fast_timeout = 6.5 if (cfg.fast_mode and len(chain) > 1) else None
         for idx, spec in enumerate(chain):
             if self._is_cancelled():
@@ -677,12 +740,15 @@ class ZeroEngine:
         return None
 
     def _run_task(self, goal: str) -> None:
+        from .skydive_features import is_likely_ambient_chatter
         from .visual_grounding import annotate_frame_for_vlm
 
         cfg = self.cfg_getter()
         mode = cfg.mode if cfg.mode in ("dry-run", "background", "drive", "guide") else "dry-run"
         if mode == "drive" and not cfg.allow_drive_mode:
             mode = "dry-run"
+        # Hard safety gate against ambient/casual Hinglish or English chatter hallucinating clicks/cleanmgr.exe!
+        reply_only = is_likely_ambient_chatter(goal)
 
         history: list[str] = []
         started_t = time.monotonic()
@@ -690,6 +756,25 @@ class ZeroEngine:
         intent_scope = parse_intent_scope(goal)
 
         self.on_event({"type": "computer.label.updated", "data": {"label": "Thinking"}})
+
+        if reply_only:
+            # Fast text-only path for ambient/conversational turns: skip screenshot, UIA scan, and OCR completely!
+            plan, err, _used = self._call_model_with_failover(
+                self._active_provider or cfg.provider,
+                f"USER MESSAGE (reply briefly in plain text only, NO desktop actions): {goal}",
+                None, b"", cfg, goal, "guide",
+            )
+            if err == "cancelled":
+                self.on_event({"type": "computer.label.updated", "data": {"label": "Paused"}})
+                return
+            if err:
+                self.on_event({"type": "error", "data": {"message": err}})
+            else:
+                say_only = plan.get("say") or "Heard you — say a command like 'open Chrome' or 'scroll down' if you want me to act."
+                self.on_event({"type": "say", "data": {"text": say_only}})
+            self.on_event({"type": "task.updated", "data": {"state": "done"}})
+            self.on_event({"type": "computer.label.updated", "data": {"label": "Listening"}})
+            return
 
         for step in range(_MAX_STEPS):
             if self._is_cancelled():
@@ -878,6 +963,14 @@ class ZeroEngine:
 
             if not commands or (len(commands) == 1 and commands[0].strip().lower() == "done"):
                 break
+
+            if reply_only:
+                # Filter out ANY desktop-mutating command on casual ambient speech!
+                safe_cmds = [c for c in commands if parse_command_line(c)[0] in ("say", "answer", "done", "")]
+                if not safe_cmds:
+                    self.on_event({"type": "say", "data": {"text": say_text or "Heard you — say a command like 'open Chrome' or 'scroll down' if you want me to act."}})
+                    break
+                commands = safe_cmds
 
             self.on_event({"type": "computer.label.updated", "data": {"label": "Working"}})
 

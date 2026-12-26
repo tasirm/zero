@@ -256,12 +256,15 @@ def normalize_hinglish_command(text: str) -> str:
     if re.search(r"\b(?:aadha|adha|half)\s+page\s+(?:upar|up)\b", low):
         return "scroll up"
     m_nt_site = re.match(
-        r"^(?:naye|naya|new)\s+tab\s+(?:mein|me|pe|par)\s+(.+?)\s+(?:kholo|khol\s+do|open\s+karo|chalao)$",
+        r"^(?:naye|naya|nayi|new)\s+tab\s+(?:mein|me|pe|par|open\s+karo|kholo|khol\s+ke|khol\s+kar)(?:\s+(?:aur|and))?(?:\s+(?:usmein|usme|ismein|isme|in\s+that|in\s+it))?\s+(.+?)\s+(?:kholo|khol\s+do|open\s+karo|chalao)$",
         stripped,
         re.I,
     )
     if m_nt_site:
         site = m_nt_site.group(1).strip()
+        if "." in site:
+            u = site if site.lower().startswith(("http://", "https://")) else f"https://{site}"
+            return f"open a new tab and open {u}"
         return f"search google for {site}" if " " in site else f"open https://www.{site.lower()}.com"
     m_snap_h = re.match(
         r"^(?:is|ye|yeh)\s+window\s+ko\s+(left|right|top|bottom|center)\s+(?:side\s+)?(?:mein|me|pe|par)?\s*(?:laga\s+do|snap\s+karo|kar\s+do|rakho)$",
@@ -325,7 +328,12 @@ def normalize_hinglish_command(text: str) -> str:
             mapped = _NOUN_ALIASES[target_low]
             if mapped in ("edge", "calculator", "explorer", "documents"):
                 return f"open {mapped}"
-        if target_low not in ("ise", "isko", "ye", "yeh", "wo"):
+        if (
+            target_low not in ("ise", "isko", "ye", "yeh", "wo")
+            and " aur " not in f" {target_low} "
+            and " and " not in f" {target_low} "
+            and not re.search(r"\b(?:open\s+karo|kholo|khol\s+do|tab)\b", target_low)
+        ):
             return f"open {target}"
 
     # e.g. "kholo edge", "open karo chrome"

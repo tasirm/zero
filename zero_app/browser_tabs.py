@@ -80,6 +80,10 @@ def parse_tab_command(raw_text: str) -> Optional[dict[str, str]]:
         return {"target": m_side.group(1) or m_side.group(2), "browser": browser}
     if re.match(r"^(?:last|aakhri|akhri|आखिरी)\s+tab$", body):
         return {"target": "last", "browser": browser}
+    if re.match(r"^(?:prev|previous|pichla|pichhla|पिछला)\s+tab$", body):
+        return {"target": "previous", "browser": browser}
+    if re.match(r"^(?:next|agla|अगला)\s+tab$", body):
+        return {"target": "next", "browser": browser}
     m_num = re.match(r"^(?:tab\s+(?:number\s+)?([1-9]\d{0,2})|([1-9]\d{0,2})(?:st|nd|rd|th)\s+tab)$", body)
     if m_num:
         return {"target": f"index:{m_num.group(1) or m_num.group(2)}", "browser": browser}
@@ -111,6 +115,10 @@ def select_tab_targets(tabs: list[dict[str, Any]], query: str) -> list[dict[str,
         return [tabs[idx]]
     if query == "last":
         return [tabs[-1]]
+    if query == "previous":
+        return [tabs[idx - 1]] if idx > 0 else []
+    if query == "next":
+        return [tabs[idx + 1]] if idx + 1 < len(tabs) else []
     if query == "left":
         return list(reversed(tabs[:idx]))
     if query == "right":

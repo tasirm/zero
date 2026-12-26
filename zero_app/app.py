@@ -111,6 +111,10 @@ class ZeroController:
             silence_s=max(0.20, float(self.cfg.vad_silence_s)),
         )
         warm_stt_connection(enabled=(self.cfg.stt_backend == "gemini"))
+        if self.cfg.stt_backend == "whisper-local":
+            from .local_servers import local_servers
+
+            threading.Thread(target=local_servers.ensure_whisper, name="ZeroWhisperBoot", daemon=True).start()
         self.tts = NeuralTTS(voice=self.cfg.neural_voice, on_speaking_change=self.always_listener.set_speaking)
         self.clipboard_mgr = ClipboardManager()
         self.routines = RoutineStore()
@@ -145,6 +149,11 @@ class ZeroController:
         self._last_task_text = ""
         self._last_user_hwnd = 0
         self._transcribing = False
+        from .skydive_features import LayoutHistory
+
+        self._layout_history = LayoutHistory()
+        self._last_scroll_dir = 0
+        self._last_scroll_ts = 0.0
 
         # Apply theme
         self.qt_app.setStyleSheet(build_qss(self.cfg.theme))
@@ -557,8 +566,12 @@ class ZeroController:
         def _worker():
             try:
                 asr_url = self.cfg.custom_asr_url
-                if self.cfg.stt_backend == "whisper-local" or whisper_local_available(asr_url):
+                if self.cfg.stt_backend == "whisper-local":
                     txt, err = transcribe_wav_whisper_local(wav_bytes, self.cfg.stt_language, base_url=asr_url)
+                    if err:
+                        txt_w, err_w = transcribe_wav_windows_local(wav_bytes, self.cfg.stt_language)
+                        if not err_w:
+                            txt, err = txt_w, ""
                 elif self.cfg.stt_backend == "gemini":
                     txt, err = transcribe_wav_gemini(
                         wav_bytes,
@@ -895,6 +908,8 @@ class ZeroController:
                 self.quota.record_request(self._active_provider, instant=True)
                 self._refresh_quota_ui()
                 append_history({"mode": self.cfg.mode, "line": "press ctrl+w" if tab_cmd.get("target") == "current" else f"tab:{tab_cmd.get('target')}", "text": text, "latency_ms": round(lat_tab, 1), "source": "local-tab", "status": "ok"})
+            else:
+                append_history({"mode": self.cfg.mode, "line": f"tab:{tab_cmd.get('target')}", "text": text, "latency_ms": round(lat_tab, 1), "source": "local-tab", "status": msg_t})
             return
 
         # 0.896) SWITCH BACK / PREVIOUS APP (0-API)
@@ -906,6 +921,156 @@ class ZeroController:
                 return
             self.drive.press("alt+tab")
             self.popover.add_step("⇄ Alt+Tab", "#34C77B")
+            return
+
+        # 0.8961) ZERO SELF COMMANDS ("Click on settings in Zero.", "open api keys in zero") — 0 API!
+        if intent and intent.kind == "self_command":
+            act = str(intent.args.get("action") or "settings")
+            tab_idx = {"settings": 0, "keys": 1, "models": 2}.get(act, 0)
+            self.open_settings(tab_idx)
+            self.popover.add_step(f"⚡ Opened Zero {act.title()}  (0 API)", "#34C77B")
+            self.quota.record_request(self._active_provider, instant=True)
+            self._refresh_quota_ui()
+            return
+
+        # 0.8962) PURE CONVERSATIONAL ACKNOWLEDGEMENTS & IDENTITY ("Sahi hai.", "kya naam hai tumhara?") — 0 API!
+        if intent and intent.kind == "quick_reply":
+            qr = str(intent.args.get("text") or "Ready!")
+            self.popover.set_task_title(text)
+            self.popover.add_step(f"💬 {qr}  (0 API)", "#749EFF")
+            self.overlay.handle_overlay_event({"kind": "answer", "label": qr, "ttl_ms": 5000})
+            self._last_reply_text = qr
+            if self.cfg.speak_replies:
+                self.tts.speak(qr, rate=self.cfg.tts_rate)
+            append_history({"mode": self.cfg.mode, "line": f"answer {qr}", "text": text, "latency_ms": 0.5, "source": "local-reply", "status": "ok"})
+            return
+        if intent and intent.kind == "ack":
+            self.popover.add_step(f"💬 Got it! ('{text[:32]}')  · 0 API", "#98A1B3")
+            self.overlay.set_state("idle")
+            return
+
+        # 0.8963) INSTANT EXACT VOICE MATH (English + Hinglish, zero eval(), zero API!)
+        if intent and intent.kind == "voice_math":
+            expr = str(intent.args.get("expr") or "")
+            res_m = str(intent.args.get("result") or "")
+            msg_m = f"{expr} = {res_m}"
+            self.popover.set_task_title(text)
+            self.popover.add_step(f"🧮 {msg_m}  (0 API)", "#34C77B")
+            self.overlay.handle_overlay_event({"kind": "answer", "label": msg_m, "ttl_ms": 7500})
+            self._last_reply_text = msg_m
+            if self.cfg.speak_replies:
+                self.tts.speak(f"Equals {res_m}", rate=self.cfg.tts_rate)
+            self.quota.record_request(self._active_provider, instant=True)
+            self._refresh_quota_ui()
+            append_history({"mode": self.cfg.mode, "line": f"math {msg_m}", "text": text, "latency_ms": 0.5, "source": "local-math", "status": "ok"})
+            return
+
+        # 0.8964) LOCAL SELF-DIAGNOSTICS ("check my computer", Opensky PERM-6) — 0 network!
+        if intent and intent.kind == "self_check":
+            from .skydive_features import run_self_diagnostics
+
+            self.popover.set_task_title("Check my computer")
+            self.popover.add_step("🩺 Running local hardware & helper checks...", "#38BDF8")
+
+            def _diag():
+                info = run_self_diagnostics()
+                summary = (
+                    f"UIA: {info['uia_backend']} · Capture: {info['capture']} · "
+                    f"Display: {info['desktop']} · Mic: {info['microphone']} · "
+                    f"OCR: {info['ocr']} · FFmpeg: {'yes' if info['ffmpeg'] else 'gif-fallback'}"
+                )
+                self.bridge.say_event.emit(summary)
+
+            threading.Thread(target=_diag, name="ZeroDiag", daemon=True).start()
+            return
+
+        # 0.89645) SILENT LOCAL SCREEN RECORDING ("record 5", Opensky REC-1..4: 1–15 s)
+        if intent and intent.kind == "record_screen":
+            from .skydive_features import record_screen_clip
+
+            secs = int(intent.args.get("seconds") or 5)
+            self.popover.set_task_title(f"Record screen ({secs}s)")
+            self.popover.add_step(f"● Recording screen silently for {secs}s...", "#F05665")
+            self.overlay.set_state("error", f"Recording {secs}s...", ttl_s=float(secs))
+
+            def _rec():
+                ok_r, path_or_err = record_screen_clip(seconds=secs)
+                if ok_r:
+                    self.bridge.say_event.emit(f"Saved silent recording → {Path(path_or_err).name}")
+                else:
+                    self.bridge.say_event.emit(path_or_err)
+
+            threading.Thread(target=_rec, name="ZeroRec", daemon=True).start()
+            return
+
+        # 0.89648) MULTI-WINDOW LAYOUT TILING + UNDO / SWAP (jiwa desktop-voice.js) — 0 API!
+        if intent and intent.kind == "layout" and self.cfg.mode in ("drive", "background"):
+            import ctypes
+            import ctypes.wintypes as wt
+
+            lk = str(intent.args.get("kind") or "")
+            u32 = ctypes.windll.user32
+            if lk == "undo":
+                prev_lay = self._layout_history.pop()
+                if prev_lay is None:
+                    self.popover.add_step("No previous layout saved to undo.", "#F5A623")
+                    return
+                for hw, (l, t, r, b) in prev_lay.rects:
+                    u32.ShowWindow(int(hw), 9)
+                    u32.MoveWindow(int(hw), int(l), int(t), max(200, int(r - l)), max(200, int(b - t)), True)
+                self.popover.add_step("⇄ Restored previous window layout  (0 API)", "#34C77B")
+                return
+            mx, my, mw, mh = monitor_rect_for_window(self._last_user_hwnd) if self._last_user_hwnd else primary_screen_rect()
+            if lk == "split":
+                w_left = find_target_windows(str(intent.args.get("left") or ""))
+                w_right = find_target_windows(str(intent.args.get("right") or ""))
+                if w_left and w_right and w_left[0].hwnd != w_right[0].hwnd:
+                    self._layout_history.push([(w_left[0].hwnd, w_left[0].rect), (w_right[0].hwnd, w_right[0].rect)])
+                    hw_l, hw_r = w_left[0].hwnd, w_right[0].hwnd
+                    half_w = mw // 2
+                    u32.ShowWindow(hw_l, 9)
+                    u32.ShowWindow(hw_r, 9)
+                    u32.MoveWindow(hw_l, mx, my, half_w, mh, True)
+                    u32.MoveWindow(hw_r, mx + half_w, my, mw - half_w, mh, True)
+                    self.popover.add_step(f"⚡ Tiled {w_left[0].exe.removesuffix('.exe')} | {w_right[0].exe.removesuffix('.exe')}  (0 API)", "#34C77B")
+                    self.quota.record_request(self._active_provider, instant=True)
+                    self._refresh_quota_ui()
+                    return
+            elif lk == "swap":
+                wins_s = list_visible_windows(include_minimized=False)
+                if len(wins_s) >= 2:
+                    a, b = wins_s[0], wins_s[1]
+                    self._layout_history.push([(a.hwnd, a.rect), (b.hwnd, b.rect)])
+                    u32.MoveWindow(a.hwnd, b.rect[0], b.rect[1], max(200, b.rect[2] - b.rect[0]), max(200, b.rect[3] - b.rect[1]), True)
+                    u32.MoveWindow(b.hwnd, a.rect[0], a.rect[1], max(200, a.rect[2] - a.rect[0]), max(200, a.rect[3] - a.rect[1]), True)
+                    self.popover.add_step(f"⇄ Swapped {a.exe.removesuffix('.exe')} ↔ {b.exe.removesuffix('.exe')}  (0 API)", "#34C77B")
+                    return
+
+        # 0.89649) BROWSER VOICE / SCROLL PAGES / "A LITTLE MORE" (Opensky CMD-5) — 0 API!
+        from .skydive_features import parse_browser_voice
+
+        bv = parse_browser_voice(text, self._last_scroll_dir, time.monotonic() - self._last_scroll_ts)
+        if bv is not None and self.cfg.mode in ("drive", "background"):
+            t0_bv = time.monotonic()
+            if self.popover.isVisible():
+                self.popover.hide()
+                time.sleep(0.02)
+            if self._last_user_hwnd:
+                focus_window(self._last_user_hwnd)
+            if bv["kind"] == "hotkey":
+                self.drive.press(str(bv["combo"]))
+                label_bv = str(bv["label"])
+            else:
+                mx, my, mw, mh = monitor_rect_for_window(self._last_user_hwnd) if self._last_user_hwnd else primary_screen_rect()
+                self.drive.scroll(mx + mw // 2, my + mh // 2, dx=0, dy=int(bv["dy"]))
+                self._last_scroll_dir = int(bv.get("dir") or (1 if bv["dy"] < 0 else -1))
+                self._last_scroll_ts = time.monotonic()
+                label_bv = f"Scrolled ({bv['dy']:+d})"
+            lat_bv = (time.monotonic() - t0_bv) * 1000.0
+            self.popover.add_step(f"⚡ {label_bv}  ({lat_bv:.0f} ms · 0 API)", "#34C77B")
+            self.quota.record_request(self._active_provider, instant=True)
+            self._refresh_quota_ui()
+            append_history({"mode": self.cfg.mode, "line": label_bv, "text": text, "latency_ms": round(lat_bv, 1), "source": "local-scroll", "status": "ok"})
             return
 
         # 0.8965) BARE "SHOW DESKTOP" / "ON DESKTOP" (never burn a 3s Vision call on stray fragments!)
@@ -924,6 +1089,39 @@ class ZeroController:
             self._refresh_quota_ui()
             append_history({"mode": self.cfg.mode, "line": "minimize_all", "text": text, "latency_ms": round(lat_sd, 1), "source": "local-desktop", "status": "ok"})
             return
+
+        # 0.8967) FAST BROWSER ADDRESS BAR ("In the address bar type facebook.com" -> 15.1s LLM -> ~35ms 0-API!)
+        if intent and intent.kind == "address_bar_write" and self.cfg.mode == "drive":
+            t0_ab = time.monotonic()
+            ab_text = str(intent.args.get("text") or "").strip()
+            fg_ab = frontmost_window()
+            ab_hwnd = (fg_ab.hwnd if fg_ab and fg_ab.pid != os.getpid() and fg_ab.hwnd else 0) or self._last_user_hwnd
+            if not ab_hwnd or not any(
+                (w.exe or "").lower() in ("chrome.exe", "msedge.exe", "brave.exe", "firefox.exe")
+                for w in [fg_ab] if w is not None
+            ):
+                for br_n in ("chrome", "msedge", "brave", "firefox"):
+                    bh = find_target_windows(br_n)
+                    if bh:
+                        ab_hwnd = bh[0].hwnd
+                        break
+            if ab_hwnd and ab_text:
+                if self.popover.isVisible():
+                    self.popover.hide()
+                    time.sleep(0.02)
+                focus_window(ab_hwnd)
+                time.sleep(0.03)
+                self.drive.press("ctrl+l")
+                time.sleep(0.04)
+                self.drive.type_text(ab_text, abort_fn=lambda: self._stop_requested, check_hwnd=ab_hwnd)
+                self.drive.press("enter")
+                lat_ab = (time.monotonic() - t0_ab) * 1000.0
+                self.popover.set_task_title(text)
+                self.popover.add_step(f"⚡ Address bar → '{ab_text[:32]}'  ({lat_ab:.0f} ms · 0 API)", "#34C77B")
+                self.quota.record_request(self._active_provider, instant=True)
+                self._refresh_quota_ui()
+                append_history({"mode": self.cfg.mode, "line": f'ctrl+l type "{ab_text}" + enter', "text": text, "latency_ms": round(lat_ab, 1), "source": "local-address", "status": "ok"})
+                return
 
         # 0.8968) FAST FORM / GMAIL FIELD WRITER ("In the subject section write resume.", "il subject section right ...") — 0 API!
         if intent and intent.kind == "field_write" and self.cfg.mode == "drive":
@@ -1140,6 +1338,28 @@ class ZeroController:
                     self._refresh_quota_ui()
                     append_history({"mode": self.cfg.mode, "line": f"click {bx} {by}", "text": text, "latency_ms": lat_ms, "sx": bx, "sy": by, "source": "local-dialog", "status": "ok"})
                     return
+
+        # 0.8979) FAST FOCUSED SEARCH ("Search for zero" when Start/search box already focused!) — 0 API!
+        if intent and intent.kind == "focused_search" and self.cfg.mode == "drive":
+            from .uia_fast import get_focused_field_info
+
+            t0_fs = time.monotonic()
+            foc_info = get_focused_field_info()
+            if foc_info and foc_info.get("is_field") and not foc_info.get("is_password"):
+                sq_text = str(intent.args.get("query") or "")
+                if sq_text:
+                    if self.popover.isVisible():
+                        self.popover.hide()
+                        time.sleep(0.02)
+                    ok_tp, _ = self.drive.type_text(sq_text, abort_fn=lambda: self._stop_requested)
+                    if ok_tp:
+                        lat_fs = (time.monotonic() - t0_fs) * 1000.0
+                        self.popover.set_task_title(text)
+                        self.popover.add_step(f"⚡ Typed '{sq_text[:28]}' in {foc_info.get('name') or 'search'}  ({lat_fs:.0f} ms · 0 API)", "#34C77B")
+                        self.quota.record_request(self._active_provider, instant=True)
+                        self._refresh_quota_ui()
+                        append_history({"mode": self.cfg.mode, "line": f'type "{sq_text}"', "text": text, "latency_ms": round(lat_fs, 1), "source": "local-search", "status": "ok"})
+                        return
 
         # 0.898) OFFLINE DESKTOP RAG (SQLite FTS5 notes & PDF search with citation cards!)
         if intent and intent.kind == "rag_index":
@@ -1895,8 +2115,12 @@ class ZeroController:
 
         def _worker():
             asr_url = self.cfg.custom_asr_url
-            if self.cfg.stt_backend == "whisper-local" or whisper_local_available(asr_url):
+            if self.cfg.stt_backend == "whisper-local":
                 txt, err = transcribe_wav_whisper_local(wav, self.cfg.stt_language, base_url=asr_url)
+                if err:
+                    txt_w, err_w = transcribe_wav_windows_local(wav, self.cfg.stt_language)
+                    if not err_w:
+                        txt, err = txt_w, ""
             elif self.cfg.stt_backend == "gemini":
                 txt, err = transcribe_wav_gemini(
                     wav,
@@ -1914,6 +2138,7 @@ class ZeroController:
         if err:
             self.popover.add_step(f"🎤 {err}", "#F05665")
             self.overlay.set_state("error", "Speech error", ttl_s=2.0)
+            append_history({"mode": self.cfg.mode, "line": "stt_error", "text": err[:120], "source": self.cfg.stt_backend, "status": "error"})
             return
         clean = text.strip()
         if not clean:
@@ -1921,6 +2146,7 @@ class ZeroController:
             return
         if is_suspicious_transcript(clean, getattr(self, "_last_wav_dur_s", 0.0)):
             self.popover.add_step("↻ Ignored likely STT loop hallucination.", "#F5A623")
+            append_history({"mode": self.cfg.mode, "line": "stt_hallucination", "text": clean[:80], "source": self.cfg.stt_backend, "status": "ignored"})
             self.overlay.set_state("listening" if self.cfg.always_listening else "idle")
             return
         self.popover.set_partial_transcript(clean)
@@ -2076,6 +2302,7 @@ class ZeroController:
             msg = scrub_secret(str(data.get("message", "Unknown error")))
             self.popover.add_step(f"⚠ {msg}", "#F05665")
             self.overlay.set_state("error", msg[:40], ttl_s=2.5)
+            append_history({"mode": self.cfg.mode, "line": "engine_error", "text": self._last_task_text, "source": self._active_provider, "status": msg[:120]})
             # Multi-Key Pool + Provider Auto-Fallback on 429!
             if self.cfg.auto_fallback_on_429 and self.quota.is_rate_limit_error(msg):
                 active_vendor, _ = split_provider(self._active_provider)

@@ -205,6 +205,42 @@ def parse_local_intent(raw_text: str) -> Optional[LocalIntent]:
     if low in ("switch back", "previous app", "go back to previous app", "pichla app", "wapas jao"):
         return LocalIntent("switch_back", {})
 
+    # Self-app commands ("Click on settings in Zero.", "open zero settings", "open api keys in zero")
+    if re.fullmatch(r"(?:(?:open|click(?:\s+on)?|show|go\s+to)\s+)?(?:the\s+)?(?:settings\s+in\s+zero|zero(?:'s)?\s+settings)", low):
+        return LocalIntent("self_command", {"action": "settings"})
+    if re.fullmatch(r"(?:(?:open|click(?:\s+on)?|show|go\s+to)\s+)?(?:the\s+)?(?:api\s+keys?\s+in\s+zero|zero(?:'s)?\s+api\s+keys?)", low):
+        return LocalIntent("self_command", {"action": "keys"})
+    if re.fullmatch(r"(?:(?:open|click(?:\s+on)?|show)\s+)?(?:the\s+)?(?:models?\s+in\s+zero|zero(?:'s)?\s+models?)", low):
+        return LocalIntent("self_command", {"action": "models"})
+
+    # Instant 0-API identity & greetings (never burn a screenshot + UIA scan + 1.8s LLM call!)
+    if re.fullmatch(r"(?:what(?:'s|\s+is)\s+your\s+name|who\s+are\s+you|kya\s+naam\s+hai\s+(?:tumhara|aapka)|(?:tumhara|aapka)\s+naam\s+kya\s+hai|tum\s+kaun\s+ho|aap\s+kaun\s+ho|who\s+r\s+u)", low):
+        reply = "Mera naam Zero hai — your Windows desktop assistant." if any(w in low for w in ("naam", "tum", "aap", "kaun", "kya")) else "I'm Zero, your Windows desktop assistant."
+        return LocalIntent("quick_reply", {"text": reply})
+    if low in ("hello", "hi", "hey", "namaste", "hi zero", "hello zero", "how are you", "kaise ho", "kya haal hai"):
+        reply = "Main bilkul theek hoon! Batao kya kaam hai?" if low in ("kaise ho", "kya haal hai") else "Hey! Ready — tell me what to do."
+        return LocalIntent("quick_reply", {"text": reply})
+
+    # Self-diagnostics ("check my computer", Opensky PERM-6) & silent recording ("record 5", Opensky REC-1..4)
+    if low in ("check my computer", "run diagnostics", "self check", "system check", "check zero"):
+        return LocalIntent("self_check", {})
+    m_rec_scr = re.fullmatch(r"record(?:\s+(?:the\s+|my\s+)?screen)?(?:\s+(?:for\s+)?(\d{1,2})(?:\s*(?:s|sec|secs|seconds?))?)?", low)
+    if m_rec_scr and "routine" not in low and "workflow" not in low and "macro" not in low:
+        secs = int(m_rec_scr.group(1) or 5)
+        return LocalIntent("record_screen", {"seconds": max(1, min(15, secs))})
+
+    # Fast exact voice math (English + Hinglish, zero eval(), zero API!)
+    from .skydive_features import is_acknowledgement, parse_layout_command, parse_voice_math
+
+    if is_acknowledgement(low):
+        return LocalIntent("ack", {"text": text.strip()})
+    vm = parse_voice_math(text)
+    if vm is not None:
+        return LocalIntent("voice_math", vm)
+    lay = parse_layout_command(text)
+    if lay is not None:
+        return LocalIntent("layout", lay)
+
     # Desktop-scoped commands: minimize all apps first, then find/open the asked item on desktop
     if low in ("on desktop", "to desktop", "show desktop", "show the desktop", "go to desktop", "go to the desktop", "desktop"):
         return LocalIntent("show_desktop", {})
@@ -273,6 +309,25 @@ def parse_local_intent(raw_text: str) -> Optional[LocalIntent]:
             action = "find" if verb_raw.startswith(("find", "locate", "where", "show")) else "open"
             return LocalIntent("desktop_action", {"action": action, "query": target_q})
 
+    # Fast browser address bar navigation ("In the address bar type facebook.com" -> 15.1s LLM -> ~35ms 0-API!)
+    _raw_clean = text.strip().rstrip(".")
+    m_addr = (
+        re.match(
+            r"^(?:in|il|on)\s+(?:the\s+)?(?:address|url|location|search)\s+(?:bar|box|field)\s+(?:write|right|type|enter|put|go\s+to)\s+(.+)$",
+            _raw_clean,
+            re.I,
+        )
+        or re.match(
+            r"^(?:write|right|type|enter|put)\s+(.+?)\s+(?:in|il|into|on)\s+(?:the\s+)?(?:address|url|location)\s+(?:bar|box|field)$",
+            _raw_clean,
+            re.I,
+        )
+    )
+    if m_addr:
+        addr_val = m_addr.group(1).strip().strip('"').strip("'")
+        if addr_val:
+            return LocalIntent("address_bar_write", {"text": addr_val})
+
     # Fast local form/email field writer (handles Gmail To/Subject/Body + ASR typos like "il subject section right ...")
     _FIELD_ALIASES: dict[str, list[str]] = {
         "to": ["to recipients", "to", "recipients"],
@@ -282,7 +337,6 @@ def parse_local_intent(raw_text: str) -> Optional[LocalIntent]:
         "body": ["message body", "body", "email body", "compose"],
         "search": ["search", "search mail", "search box"],
     }
-    _raw_clean = text.strip().rstrip(".")
     m_fw = (
         re.match(
             r"^(?:in|il|on)\s+(?:the\s+)?(to|cc|bcc|subject|body|message\s+body|search)\s+(?:section|field|box|bar|line|area)\s+(?:write|right|type|enter|put)\s+(.+)$",
@@ -316,14 +370,15 @@ def parse_local_intent(raw_text: str) -> Optional[LocalIntent]:
     _site_names_pat = "(" + "|".join(sorted((re.escape(k) for k in _KNOWN_SITES), key=len, reverse=True)) + ")"
     _wants_new_tab = bool(re.search(r"\bnew\s+tab\b", low))
 
+    _tail_in_that = r"(?:\s+(?:in\s+(?:that|it|there)|on\s+(?:that|it)|there))?"
     m_url_full = (
         re.match(
-            rf"^(?:open\s+(?:a\s+)?new\s+tab(?:\s+(?:in|on)\s+{_br_pat})?\s+and\s+(?:open|go\s+to|visit|navigate\s+to)\s+){_url_pat}(?:\s+(?:in|on)\s+{_br_pat})?$",
+            rf"^(?:open\s+(?:a\s+)?new\s+tab(?:\s+(?:in|on)\s+{_br_pat})?\s+and\s+(?:open|go\s+to|visit|navigate\s+to)\s+){_url_pat}(?:\s+(?:in|on)\s+{_br_pat})?{_tail_in_that}$",
             text.strip().rstrip("?.!"),
             re.I,
         )
         or re.match(
-            rf"^(?:(?:open|switch\s+to)\s+{_br_pat}\s+and\s+)?(?:open|go\s+to|visit|navigate\s+to|launch)\s+{_url_pat}(?:\s+(?:in|on)\s+(?:a\s+new\s+tab\s+(?:in|on)\s+)?{_br_pat})?(?:\s+in\s+(?:a\s+)?new\s+tab)?$",
+            rf"^(?:(?:open|switch\s+to)\s+{_br_pat}\s+and\s+)?(?:open\s*|go\s+to\s+|visit\s+|navigate\s+to\s+|launch\s+){_url_pat}(?:\s+(?:in|on)\s+(?:a\s+new\s+tab\s+(?:in|on)\s+)?{_br_pat})?(?:\s+in\s+(?:a\s+)?new\s+tab)?{_tail_in_that}$",
             text.strip().rstrip("?.!"),
             re.I,
         )
@@ -344,14 +399,14 @@ def parse_local_intent(raw_text: str) -> Optional[LocalIntent]:
                 url_args["new_tab"] = True
             return LocalIntent("open_url", url_args)
 
-    # Named websites ("open gmail", "open gmail in new tab", "open youtube in chrome", "open a new tab and open gmail")
+    # Named websites ("open gmail", "open gmail in new tab", "open a new tab and open instagram in that")
     m_site = (
         re.match(
-            rf"^(?:open\s+(?:a\s+)?new\s+tab(?:\s+(?:in|on)\s+{_br_pat})?\s+and\s+(?:open|go\s+to|visit|navigate\s+to)\s+){_site_names_pat}(?:\s+(?:in|on)\s+{_br_pat})?$",
+            rf"^(?:open\s+(?:a\s+)?new\s+tab(?:\s+(?:in|on)\s+{_br_pat})?\s+and\s+(?:open|go\s+to|visit|navigate\s+to)\s+){_site_names_pat}(?:\s+(?:in|on)\s+{_br_pat})?{_tail_in_that}$",
             low,
         )
         or re.match(
-            rf"^(?:(?:open|switch\s+to)\s+{_br_pat}\s+and\s+)?(?:open|go\s+to|visit|navigate\s+to|launch)\s+(?:the\s+)?{_site_names_pat}(?:\s+(?:website|site))?(?:\s+(?:in|on)\s+(?:(?:a|the)\s+)?new\s+tab)?(?:\s+(?:in|on)\s+{_br_pat})?(?:\s+(?:in|on)\s+(?:(?:a|the)\s+)?new\s+tab)?$",
+            rf"^(?:(?:open|switch\s+to)\s+{_br_pat}\s+and\s+)?(?:open|go\s+to|visit|navigate\s+to|launch)\s+(?:the\s+)?{_site_names_pat}(?:\s+(?:website|site))?(?:\s+(?:in|on)\s+(?:(?:a|the)\s+)?new\s+tab)?(?:\s+(?:in|on)\s+{_br_pat})?(?:\s+(?:in|on)\s+(?:(?:a|the)\s+)?new\s+tab)?{_tail_in_that}$",
             low,
         )
         or re.match(
@@ -417,6 +472,13 @@ def parse_local_intent(raw_text: str) -> Optional[LocalIntent]:
     m_rag_idx = re.match(r"^index\s+(?:my\s+)?(?:folder|notes|docs|documents)(?:\s+(.+))?$", text, re.I)
     if m_rag_idx:
         return LocalIntent("rag_index", {"path": (m_rag_idx.group(1) or "").strip().strip('"')})
+
+    # Fast local "search for <query>" when a text/search box (e.g. Start Menu) is already focused!
+    m_sf = re.match(r"^(?:search\s+for|search)\s+(.+)$", text.strip().rstrip("?.!"), re.I)
+    if m_sf and not re.match(r"^(?:google|youtube|web|bing|my\s+(?:notes|docs|knowledge|pdfs?)|(?:on\s+)?[a-z0-9-]+\.(?:com|org|net|io|dev|ai|app|in|co))\b", m_sf.group(1).strip(), re.I):
+        sq = m_sf.group(1).strip().strip('"').strip("'")
+        if sq:
+            return LocalIntent("focused_search", {"query": sq})
 
     m_rag_q = re.match(r"^(?:search\s+(?:my\s+)?(?:notes|docs|knowledge(?:\s+base)?|pdfs?)\s+(?:for\s+)?|what\s+do\s+my\s+(?:notes|docs|pdfs?)\s+say\s+about\s+)(.+)$", text, re.I)
     if m_rag_q:

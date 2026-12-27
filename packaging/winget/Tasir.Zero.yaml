@@ -1,0 +1,8 @@
+# winget version manifest template for Tasir.Zero.
+# Replace every __PLACEHOLDER__ before submitting; see README.md in this
+# folder. Do not submit this template as-is.
+PackageIdentifier: Tasir.Zero
+PackageVersion: "__VERSION__"
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.6.0

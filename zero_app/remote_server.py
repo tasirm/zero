@@ -121,6 +121,8 @@ class PhoneRemoteServer:
         self.port = port
         self.status_getter = status_getter
         self.token = ""
+        self.token_ttl_s = 12 * 3600  # session token expires; restart/rotate to renew
+        self._token_expires_at = 0.0
         self._last_status = "Ready"
         self._last_reply = ""
         self._rate_hits: dict[str, deque[float]] = defaultdict(deque)
@@ -139,9 +141,15 @@ class PhoneRemoteServer:
 
     @property
     def url(self) -> str:
-        if not self._server or not self.token:
+        if not self._server or not self.token or time.time() > self._token_expires_at:
             return ""
         return f"http://{_local_ip()}:{self.port}/?t={self.token}"
+
+    def rotate_token(self) -> str:
+        """Invalidate the current session token and mint a fresh one."""
+        self.token = secrets.token_urlsafe(24)
+        self._token_expires_at = time.time() + self.token_ttl_s
+        return self.url
 
     def _rate_ok(self, ip: str, limit: int = 30, window_s: float = 10.0) -> bool:
         now = time.monotonic()
@@ -157,7 +165,8 @@ class PhoneRemoteServer:
     def start(self) -> tuple[bool, str]:
         if self._server is not None:
             return True, self.url
-        self.token = secrets.token_urlsafe(18)
+        self.token = secrets.token_urlsafe(24)
+        self._token_expires_at = time.time() + self.token_ttl_s
         parent = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -183,7 +192,12 @@ class PhoneRemoteServer:
 
             def _auth_ok(self) -> tuple[bool, bool]:
                 presented, from_query = self._present_token()
-                ok = bool(presented) and hmac.compare_digest(presented, parent.token)
+                ok = (
+                    bool(presented)
+                    and bool(parent.token)
+                    and time.time() <= parent._token_expires_at
+                    and hmac.compare_digest(presented, parent.token)
+                )
                 return ok, from_query
 
             def _json(self, code: int, payload: dict) -> None:
@@ -191,6 +205,8 @@ class PhoneRemoteServer:
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -217,7 +233,7 @@ class PhoneRemoteServer:
                 # If arriving with ?t=..., exchange into HttpOnly cookie and strip token from URL bar!
                 if from_query and path == "/":
                     self.send_response(302)
-                    self.send_header("Set-Cookie", f"zero_session={parent.token}; HttpOnly; SameSite=Strict; Path=/")
+                    self.send_header("Set-Cookie", f"zero_session={parent.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={parent.token_ttl_s}")
                     self.send_header("Location", "/")
                     self.send_header("Cache-Control", "no-store")
                     self.end_headers()
@@ -277,3 +293,4 @@ class PhoneRemoteServer:
             self._server = None
         self._thread = None
         self.token = ""
+        self._token_expires_at = 0.0

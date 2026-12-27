@@ -346,6 +346,7 @@ class ZeroEngine:
         self.memory_getter = memory_getter
 
         self._http = httpx.Client(
+            trust_env=False,  # direct provider calls; ignore ambient proxy env (faster + robust)
             timeout=25.0,
             limits=httpx.Limits(max_connections=8, max_keepalive_connections=6, keepalive_expiry=120.0),
         )
@@ -481,7 +482,18 @@ class ZeroEngine:
         ev.wait(timeout=max(5, timeout_s))
         with self._confirm_lock:
             self._pending_confirms.pop(cid, None)
-        return bool(box and box[0])
+        approved = bool(box and box[0])
+        try:  # secret-scrubbed audit timeline (policy decisions + approvals)
+            from .config import CONFIG_DIR
+            from .policy import AuditLog
+
+            AuditLog(CONFIG_DIR / "audit.jsonl").record({
+                "event": "confirmation", "confirm_id": cid,
+                "summary": summary, "approved": approved,
+            })
+        except Exception:
+            pass
+        return approved
 
     def _worker_loop(self) -> None:
         while self._running:
@@ -1065,22 +1077,22 @@ class ZeroEngine:
                     return
 
                 # Guard sensitive actions from BOTH regex AND model-declared effect metadata
-                is_sensitive = bool(_SENSITIVE_ACTION_RE.search(line) or step_effect in ("delete", "pay", "run", "send"))
-                if (cfg.confirmations or is_sensitive) and (
-                    not cfg.autonomous_mode or re.search(r"\b(powershell|cmd\.exe|regedit|format|rm -rf)\b", line, re.I)
-                ):
-                    if is_sensitive:
-                        self.on_event({"type": "computer.label.updated", "data": {"label": "Waiting for you"}})
-                        if not self._request_confirm(f"Run sensitive action ({step_effect}): {line}", cfg.confirm_timeout_s):
-                            self.on_event({"type": "computer.label.updated", "data": {"label": "Paused"}})
-                            return
-                        self.on_event({"type": "computer.label.updated", "data": {"label": "Working"}})
+                is_sensitive = bool(_SENSITIVE_ACTION_RE.search(line) or step_effect in ("delete", "pay", "run", "send", "upload", "agree"))
+                # Sensitive actions confirm even in autonomous mode (ordinary actions stay instant).
+                # A per-effect policy override of "allow" is the only explicit opt-out.
+                _override = str(getattr(cfg, "policy_overrides", {}).get(step_effect, "")).lower()
+                if is_sensitive and cfg.confirmations and _override != "allow":
+                    self.on_event({"type": "computer.label.updated", "data": {"label": "Waiting for you"}})
+                    if not self._request_confirm(f"Run sensitive action ({step_effect}): {line}", cfg.confirm_timeout_s):
+                        self.on_event({"type": "computer.label.updated", "data": {"label": "Paused"}})
+                        return
+                    self.on_event({"type": "computer.label.updated", "data": {"label": "Working"}})
 
                 item: dict[str, Any] = {
                     "cmd_id": "cmd_" + uuid.uuid4().hex[:10],
                     "line": line,
                     "mode": mode,
-                    "confirmed": bool(cfg.autonomous_mode or not cfg.confirmations),
+                    "confirmed": bool(not is_sensitive or not cfg.confirmations or _override == "allow"),
                 }
                 m_el = re.search(r"#(\d+)", line)
                 if m_el:

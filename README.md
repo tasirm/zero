@@ -46,6 +46,16 @@ Crafted by **Tasir** ([@tasirm](https://github.com/tasirm)) · Live site: **[htt
 
 ---
 
+## Trust, Workflows & Platform (Unreleased)
+
+- **Unified Policy Engine** — One risk-tiered allow/confirm/deny decision API for voice, MCP, phone remote, routines and plugins. Sensitive actions (send/delete/pay/upload/run/agree) confirm **even in autonomous mode**; ordinary actions stay instant. Every decision lands in a secret-scrubbed audit timeline (`~/.zero-ai/audit.jsonl`).
+- **Teach Mode 2.0** — Record a workflow once as semantic steps (app + role + element + intent, not just coordinates), replay it with ambiguity detection instead of guessing, and share it as a `.zero-skill` package with SHA-256 integrity and optional HMAC signing.
+- **MCP Client + App Skills** — Zero can now *consume* MCP servers (GitHub/Gmail/Calendar/Notion templates included, opt-in, no bundled credentials) and route English/Hinglish requests to app skills, combining APIs with screen control. Write-like MCP tools are policy-gated.
+- **Privacy Centre** — Local-only hard gate (cloud providers blocked), per-app capture consent, PII/secret redaction on by default, and a data-flow ledger showing which provider received each screenshot/audio/text (metadata only). Inspect it with `python -m zero_app.cli privacy`.
+- **Memory Vault** — Approved preferences, searchable task history, and per-app notes you can inspect, export, or forget: `python -m zero_app.cli memory inspect|search|forget|export`.
+- **Grounding v2** — Multi-signal element ranking (text/role/state/source/proximity), Hinglish label synonyms, scene dedup, indexed lookup, click verification with recovery, and adaptive capture ROI. Run `scripts/bench_grounding_v2.py` for accuracy@1, ambiguity/wrong-click rates, and p50/p95 latency — not just raw speed.
+- **Distribution** — Fixed EXE release workflow, Inno Setup installer, Winget templates, opt-in update checks, first-run wizard, and opt-in redacted crash diagnostics. See `packaging/README.md` (code signing needs the maintainer's certificate).
+
 ## Quick Start
 
 ```powershell
@@ -93,6 +103,8 @@ python -m venv .venv
 .\.venv\Scripts\python.exe scripts\bench_grounding.py
 .\.venv\Scripts\python.exe scripts\bench_speed.py
 .\.venv\Scripts\python.exe scripts\bench_compare.py
+.\.venv\Scripts\python.exe scripts\bench_grounding_v2.py
+.\.venv\Scripts\python.exe -m zero_app.cli privacy
 ```
 
 ---

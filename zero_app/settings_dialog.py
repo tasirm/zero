@@ -476,7 +476,7 @@ class SettingsDialog(QDialog):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(10)
 
-        self.autonomous_chk = QCheckBox("Full Autonomous Mode (run actions immediately without asking permission)")
+        self.autonomous_chk = QCheckBox("Autonomous Mode (ordinary actions instantly; sensitive actions still ask)")
         self.autonomous_chk.setChecked(self.cfg.autonomous_mode)
         layout.addWidget(self.autonomous_chk)
 
@@ -558,9 +558,25 @@ class SettingsDialog(QDialog):
         self.icon_match_chk.setChecked(self.cfg.enable_icon_matching)
         layout.addWidget(self.icon_match_chk)
 
-        self.redact_pii_chk = QCheckBox("Also mask visible emails & phone numbers in OCR before cloud upload")
+        self.redact_pii_chk = QCheckBox("Mask visible emails & phone numbers in OCR before cloud upload (recommended)")
         self.redact_pii_chk.setChecked(self.cfg.redact_pii_in_ocr)
         layout.addWidget(self.redact_pii_chk)
+
+        self.local_only_chk = QCheckBox("Local-only mode (hard block: no cloud providers for screenshot/audio/text)")
+        self.local_only_chk.setChecked(getattr(self.cfg, "local_only_mode", False))
+        layout.addWidget(self.local_only_chk)
+
+        self.data_flow_chk = QCheckBox("Data-flow log (record which provider received screenshot/audio/text)")
+        self.data_flow_chk.setChecked(getattr(self.cfg, "data_flow_logging", True))
+        layout.addWidget(self.data_flow_chk)
+
+        self.update_chk = QCheckBox("Check for updates on GitHub Releases (opt-in, never auto-installs)")
+        self.update_chk.setChecked(getattr(self.cfg, "update_check_opt_in", False))
+        layout.addWidget(self.update_chk)
+
+        self.crash_chk = QCheckBox("Allow redacted crash diagnostics bundles (opt-in)")
+        self.crash_chk.setChecked(getattr(self.cfg, "crash_diagnostics_opt_in", False))
+        layout.addWidget(self.crash_chk)
 
         blk_lbl = QLabel("Hands-off blocked apps / window titles (comma-separated — blacked out & never clicked):")
         blk_lbl.setStyleSheet("font-size: 11.5px; color: #98A1B3;")
@@ -840,7 +856,7 @@ class SettingsDialog(QDialog):
         new_cfg.allow_drive_mode = self.allow_drive_chk.isChecked()
         if not new_cfg.allow_drive_mode and new_cfg.mode == "drive":
             new_cfg.mode = "dry-run"
-        new_cfg.confirmations = False if new_cfg.autonomous_mode else self.confirm_chk.isChecked()
+        new_cfg.confirmations = self.confirm_chk.isChecked()  # independent: sensitive actions confirm even when autonomous
         new_cfg.blackout_password_managers = self.pw_blackout_chk.isChecked()
         new_cfg.dry_run_ghost_preview = self.ghost_chk.isChecked()
         new_cfg.show_companion = self.companion_chk.isChecked()
@@ -853,6 +869,10 @@ class SettingsDialog(QDialog):
         new_cfg.cdp_port = int(self.cdp_port_spin.value())
         new_cfg.enable_icon_matching = self.icon_match_chk.isChecked()
         new_cfg.redact_pii_in_ocr = self.redact_pii_chk.isChecked()
+        new_cfg.local_only_mode = self.local_only_chk.isChecked()
+        new_cfg.data_flow_logging = self.data_flow_chk.isChecked()
+        new_cfg.update_check_opt_in = self.update_chk.isChecked()
+        new_cfg.crash_diagnostics_opt_in = self.crash_chk.isChecked()
         new_cfg.blocked_apps = [p.strip() for p in self.blocked_apps_edit.text().split(",") if p.strip()]
 
         # Parse macros

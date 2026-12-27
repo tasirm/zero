@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import sys
 from typing import Any
 
@@ -208,9 +209,90 @@ _ALIAS_MAP = {
     "igris_screenshot": "zero_screenshot",
 }
 
+# --- Unified policy gate (shared with voice/remote/routines) -----------------
+_READ_ONLY_TOOLS = frozenset({
+    "zero_observe", "zero_screen_map", "zero_ocr_offline", "zero_locate_element",
+    "zero_ocr_screen", "zero_system_health", "zero_browser_dom", "zero_icon_match",
+    "zero_rag_search", "zero_list_windows",
+})
+_DESTRUCTIVE_TOOLS = frozenset({"zero_click_ui", "zero_type_text", "zero_mouse_action", "zero_keyboard_action"})
+for _tool in TOOLS:
+    _tool["annotations"] = {
+        "readOnlyHint": _tool["name"] in _READ_ONLY_TOOLS,
+        "destructiveHint": _tool["name"] in _DESTRUCTIVE_TOOLS,
+        "openWorldHint": _tool["name"] in ("zero_ocr_screen", "zero_browser_dom"),
+    }
+    if _tool["name"] not in _READ_ONLY_TOOLS:
+        _tool["inputSchema"].setdefault("properties", {})["confirmed"] = {
+            "type": "boolean",
+            "description": "Set true only after the user approved this exact action in the MCP client.",
+        }
+
+
+def _policy_gate(canonical: str, args: dict[str, Any]) -> str:
+    """Return '' if allowed, else a human-readable block/confirm message.
+
+    MCP has no native confirmation UI, so a CONFIRM decision is returned as an
+    error the client must surface to the user; retrying with confirmed=true
+    (after real user approval) or setting mcp_write_policy=allow proceeds.
+    """
+    if canonical in _READ_ONLY_TOOLS:
+        return ""
+    try:
+        from .config import AppConfig
+        from .policy import ActionRequest, AuditLog, PolicyConfig, PolicyEngine
+
+        cfg = AppConfig.load()
+        write_policy = os.environ.get("ZERO_MCP_WRITE_POLICY", getattr(cfg, "mcp_write_policy", "confirm")).lower()
+        if write_policy == "deny":
+            return "MCP write tools are disabled (mcp_write_policy=deny)."
+        verb_map = {
+            "zero_click_ui": ("click", str(args.get("name", ""))),
+            "zero_type_text": ("type", str(args.get("app", ""))),
+            "zero_open_app": ("open", str(args.get("app", ""))),
+            "zero_focus_window": (str(args.get("action", "focus")), str(args.get("title", ""))),
+            "zero_mouse_action": (str(args.get("action", "click")), ""),
+            "zero_keyboard_action": ("press", str(args.get("key") or args.get("text", ""))),
+            "zero_snap_window": ("snap", str(args.get("app", ""))),
+            "zero_screenshot": ("screenshot", ""),
+            "zero_speak": ("speak", ""),
+        }
+        verb, target = verb_map.get(canonical, (canonical, ""))
+        effect = "close" if canonical == "zero_focus_window" and verb == "close" else "none"
+        engine = PolicyEngine(PolicyConfig(
+            autonomous=bool(cfg.autonomous_mode),
+            confirmations=bool(cfg.confirmations),
+            per_effect_overrides=dict(getattr(cfg, "policy_overrides", {}) or {}),
+            blocked_apps=list(cfg.blocked_apps or []),
+            local_only=bool(getattr(cfg, "local_only_mode", False)),
+        ))
+        request = ActionRequest(source="mcp", verb=verb, target=target, effect=effect,
+                                text=str(args.get("text", ""))[:200], app=str(args.get("app", "")))
+        decision = engine.decide(request)
+        if getattr(cfg, "audit_logging", True):
+            try:
+                from .config import CONFIG_DIR
+                AuditLog(CONFIG_DIR / "audit.jsonl").log_decision(request, decision)
+            except Exception:
+                pass
+        if decision.denied:
+            return f"Blocked by Zero policy: {decision.reason}"
+        if decision.requires_confirmation and write_policy != "allow" and not args.get("confirmed"):
+            return (
+                f"Confirmation required by Zero policy: {decision.reason} "
+                "Ask the user to approve this exact action, then retry with confirmed=true."
+            )
+        return ""
+    except Exception:
+        # Fail closed for write tools if policy cannot be evaluated.
+        return "Blocked: Zero policy check failed; write tool not executed."
+
 
 def _handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     canonical = _ALIAS_MAP.get(name, name)
+    blocked = _policy_gate(canonical, args or {})
+    if blocked:
+        return {"content": [{"type": "text", "text": blocked}], "isError": True}
     uia = UIABackend()
     drive = DriveInput()
 

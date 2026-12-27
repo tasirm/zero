@@ -25,6 +25,7 @@ dev = ["pytest>=8.0.0"]
 
 [project.scripts]
 zero-mcp = "zero_app.zero_mcp:main"
+zero-cli = "zero_app.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["zero_app*"]

@@ -507,10 +507,12 @@ class ZeroController:
 
     def set_autonomous_mode(self, enabled: bool) -> None:
         self.cfg.autonomous_mode = bool(enabled)
-        self.cfg.confirmations = not bool(enabled)
+        # Confirmations stay independent: sensitive actions ask even in autonomous mode.
+        if enabled:
+            self.cfg.confirmations = True
         self.cfg.save()
         self.popover.apply_config(self.cfg)
-        msg = "⚡ Autonomous ON — acts instantly without asking" if enabled else "Safety confirmations ON"
+        msg = "⚡ Autonomous ON — ordinary actions instant, sensitive actions still ask" if enabled else "Safety confirmations ON"
         self.popover.add_step(msg, "#5B8CFF" if enabled else "#F5A623")
 
     def _play_earcon(self, kind: str = "heard") -> None:
@@ -2228,8 +2230,8 @@ class ZeroController:
         if etype == "confirm.request":
             cid = str(data.get("confirm_id", ""))
             summary = str(data.get("summary", "Confirm action?"))
-            if self.cfg.autonomous_mode:
-                # Full Autonomous Mode: execute immediately without blocking!
+            if not getattr(self.cfg, "confirmations", True):
+                # User explicitly disabled confirmations: execute immediately.
                 self.client.send_confirm_reply(cid, True)
                 self.popover.add_step(f"⚡ Auto-allowed: {summary[:48]}", "#5B8CFF")
                 self.overlay.set_state("working", f"⚡ {summary[:32]}", ttl_s=1.4)

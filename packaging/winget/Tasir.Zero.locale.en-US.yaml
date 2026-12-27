@@ -1,0 +1,31 @@
+# winget locale manifest template for Tasir.Zero.
+# Replace every __PLACEHOLDER__ before submitting; see README.md in this
+# folder. License is a placeholder on purpose: fill in the repository's
+# actual license identifier once one is chosen - do not guess it here.
+PackageIdentifier: Tasir.Zero
+PackageVersion: "__VERSION__"
+PackageLocale: en-US
+Publisher: Tasir
+PublisherUrl: https://github.com/tasirm
+PublisherSupportUrl: https://github.com/tasirm/zero/issues
+Author: Tasir
+PackageName: Zero
+PackageUrl: https://github.com/tasirm/zero
+License: "__LICENSE__"
+ShortDescription: Voice and screen AI desktop agent for Windows 10 and 11.
+Description: >-
+  Zero is a standalone voice and screen AI desktop agent for Windows.
+  Talk to it, and it can see your screen, open and control apps, browse,
+  and automate multi-step tasks - with free-tier cloud models, local
+  models (Ollama / LM Studio), or a fully local-only setup.
+Moniker: zero
+Tags:
+  - ai
+  - assistant
+  - automation
+  - desktop-agent
+  - screen
+  - voice
+ReleaseNotesUrl: "https://github.com/tasirm/zero/releases/tag/v__VERSION__"
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

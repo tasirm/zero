@@ -20,6 +20,7 @@ from .hinglish import stt_prompt_for_language
 
 # Persistent keep-alive HTTP client: eliminates ~300-600ms DNS+TCP+TLS handshake on EVERY STT call!
 _STT_CLIENT = httpx.Client(
+    trust_env=False,
     timeout=8.0,
     limits=httpx.Limits(max_connections=6, max_keepalive_connections=4, keepalive_expiry=120.0),
 )

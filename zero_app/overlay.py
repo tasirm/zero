@@ -64,6 +64,7 @@ class CompanionOverlay(QWidget):
 
         # Guide drawings & answer card
         self._drawings: list[dict[str, Any]] = []
+        self._live_indicator: str = ""  # "" | "LIVE" | "LIVE PAUSED" (live feed)
         self._answer_card: Optional[dict[str, Any]] = None
         self._private_rect: Optional[tuple[int, int, int, int]] = None
 
@@ -154,6 +155,47 @@ class CompanionOverlay(QWidget):
                 "ghost": False,
             })
 
+    def set_live_indicator(self, text: str = "") -> None:
+        """Persistent on-screen LIVE badge while the desktop feed is streaming.
+
+        Deliberately has no TTL: it stays until explicitly cleared, so the
+        user can always see when their screen is being shared with a model.
+        """
+        self._live_indicator = (text or "").strip()[:24]
+        self._sync_visibility()
+        self.update()
+
+    @property
+    def live_indicator(self) -> str:
+        return self._live_indicator
+
+    def show_guide_step(
+        self, *, cx: float, cy: float, label: str,
+        rect: Optional[tuple[float, float, float, float]] = None,
+        step_num: int = 1, total: int = 1, ttl_ms: int = 20000,
+    ) -> None:
+        """Guide mode: point/circle one target WITHOUT clicking (walkthrough)."""
+        self.handle_overlay_event({"kind": "clear"})
+        if rect:
+            self.handle_overlay_event({
+                "kind": "highlight", "rect": rect, "label": label,
+                "color": "#34C77B", "ttl_ms": ttl_ms,
+            })
+        self.handle_overlay_event({
+            "kind": "circle", "x": cx, "y": cy, "r": 34,
+            "label": label, "color": "#34C77B", "ttl_ms": ttl_ms,
+        })
+        self.handle_overlay_event({
+            "kind": "step", "num": step_num,
+            "x": cx, "y": max(24.0, cy - 52.0),
+            "label": f"Step {step_num} of {total}" if total > 1 else label,
+            "color": "#34C77B", "ttl_ms": ttl_ms,
+        })
+        self.handle_overlay_event({
+            "kind": "move_companion", "x": cx, "y": cy,
+            "label": label, "ghost": True,
+        })
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
         try:
@@ -167,7 +209,8 @@ class CompanionOverlay(QWidget):
     def _sync_visibility(self) -> None:
         """Only keep the full-screen overlay mapped when there is actually something to show."""
         active = bool(
-            self._drawings
+            self._live_indicator
+            or self._drawings
             or self._trail
             or self._answer_card
             or self.notice_text
@@ -309,7 +352,8 @@ class CompanionOverlay(QWidget):
             self.notice_text = ""
 
         needs_repaint = (
-            bool(self._drawings)
+            bool(self._live_indicator)
+            or bool(self._drawings)
             or bool(self._trail)
             or bool(self._answer_card)
             or bool(self.notice_text)
@@ -464,6 +508,13 @@ class CompanionOverlay(QWidget):
         # Companion cursor orb & state ring
         if self.show_companion and (self.state != "idle" or self.notice_text or self._trail or self.active_mode == "drive"):
             self._draw_companion(p)
+
+        # Persistent LIVE feed badge (top-center, pulsing dot)
+        if self._live_indicator:
+            paused = "PAUSED" in self._live_indicator
+            col = QColor("#F5A623") if paused else QColor("#E13C55")
+            label = f"● {self._live_indicator}"
+            self._draw_badge(p, self.width() / 2 - 52, 10, label, col, big=True)
 
         # Floating Guide answer card (top-center)
         if self._answer_card:

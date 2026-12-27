@@ -39,12 +39,16 @@ class GeminiLiveSession:
         model: str = LIVE_MODELS[0],
         on_tool_calls: Optional[Callable[[list[dict]], list[dict]]] = None,
         enable_audio_io: bool = False,
+        external_frame_pump: bool = False,
     ) -> None:
         self.capturer = capturer
         self.on_text = on_text
         self.on_state = on_state
         self.on_tool_calls = on_tool_calls
         self.enable_audio_io = enable_audio_io
+        # When True, LiveFeedEngine supplies change-gated keyframes via
+        # send_frame() instead of the internal 1fps capturer pump.
+        self.external_frame_pump = external_frame_pump
         self.model = model
         self._running = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -91,6 +95,28 @@ class GeminiLiveSession:
             self._thread.join(timeout=2.0)
             self._thread = None
         self.on_state(False, "Live stopped")
+
+    def send_frame(self, jpeg: bytes, ts: float = 0.0) -> bool:
+        """Send one live-feed keyframe over the realtime websocket.
+
+        Public sink interface for LiveFeedEngine (SessionSinkAdapter).
+        Returns False when no session is connected (caller falls back).
+        """
+        if not jpeg or not self._running or not self._loop or not self._ws:
+            return False
+        payload = {
+            "realtimeInput": {
+                "mediaChunks": [{
+                    "mimeType": "image/jpeg",
+                    "data": base64.b64encode(jpeg).decode("ascii"),
+                }]
+            }
+        }
+        try:
+            asyncio.run_coroutine_threadsafe(self._ws.send(json.dumps(payload)), self._loop)
+            return True
+        except Exception:
+            return False
 
     def send_text(self, text: str) -> None:
         if not self._running or not self._loop or not self._ws:
@@ -214,7 +240,7 @@ class GeminiLiveSession:
                         }))
                     await asyncio.sleep(1.0)
 
-            pump = asyncio.create_task(_frame_pump())
+            pump = None if self.external_frame_pump else asyncio.create_task(_frame_pump())
             mic_pump = None
             in_stream = None
             out_stream = None

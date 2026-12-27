@@ -868,6 +868,38 @@ def parse_hotkey(spec: str) -> tuple[int, int]:
     return mods, vk
 
 
+# Virtual keys polled for touch-to-pause: mouse buttons + common typing keys.
+# Esc (0x1B) and the talk hotkey are handled separately and excluded by caller.
+TOUCH_PAUSE_VKS: tuple[int, ...] = (
+    0x01, 0x02, 0x04,  # left / right / middle mouse buttons
+    0x08, 0x09, 0x0D, 0x20,  # backspace, tab, enter, space
+    *range(0x30, 0x3A),  # 0-9
+    *range(0x41, 0x5B),  # A-Z
+    0x25, 0x26, 0x27, 0x28,  # arrows
+    0x2E,  # delete
+)
+
+
+def touch_pause_trigger(
+    prev_down: set[int],
+    cur_down: set[int],
+    *,
+    mouse_moved_px: int = 0,
+    threshold_px: int = 22,
+    ignore_vks: frozenset[int] | set[int] = frozenset(),
+) -> bool:
+    """Pure touch-to-pause decision: fresh user key/click press or mouse grab.
+
+    Only *new* presses count (a key held since before the task started does
+    not pause it), and synthetic-input windows are handled by the caller via
+    ``notify_synthetic_input`` so Zero's own clicks/typing never self-pause.
+    """
+    if mouse_moved_px > threshold_px:
+        return True
+    fresh = (cur_down - prev_down) - set(ignore_vks)
+    return bool(fresh)
+
+
 class SafetyHookThread:
     """100% NON-BLOCKING global hotkey & safety monitor (zero WH_MOUSE_LL / WH_KEYBOARD_LL hooks!).
 
@@ -911,6 +943,7 @@ class SafetyHookThread:
         self._poll_thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._ignore_until = 0.0
+        self._prev_touch_down: set[int] = set()
 
     def notify_synthetic_input(self, duration_s: float = 0.12) -> None:
         """Ignore cursor/key polling briefly right after Zero injects input."""
@@ -1011,19 +1044,38 @@ class SafetyHookThread:
                     if self.on_talk_up:
                         threading.Thread(target=self.on_talk_up, daemon=True).start()
 
-            # 3) Drive mode user takeover check (mouse move / click / key)
+            # 3) Touch-to-pause: user grabs mouse OR presses key/click while
+            #    Zero is acting. Synthetic input windows (notify_synthetic_input,
+            #    refreshed by every DriveInput call) are ignored so Zero never
+            #    pauses itself; only fresh presses count.
             if self.detect_takeover and now > self._ignore_until:
                 pt = cursor_pos()
+                moved = 0
                 if self._last_mouse_pt is not None:
-                    dx = abs(pt[0] - self._last_mouse_pt[0])
-                    dy = abs(pt[1] - self._last_mouse_pt[1])
-                    threshold = 50 if self.assistive_pointer else 22
-                    if dx + dy > threshold:
-                        self.detect_takeover = False
-                        threading.Thread(target=self.on_takeover, daemon=True).start()
+                    moved = abs(pt[0] - self._last_mouse_pt[0]) + abs(pt[1] - self._last_mouse_pt[1])
+                threshold = 50 if self.assistive_pointer else 22
+                cur_down = {
+                    vk for vk in TOUCH_PAUSE_VKS
+                    if user32.GetAsyncKeyState(vk) & 0x8000
+                }
+                ignore = {0x1B}
+                if talk_vk:
+                    ignore.add(talk_vk)
+                if touch_pause_trigger(
+                    self._prev_touch_down, cur_down,
+                    mouse_moved_px=moved, threshold_px=threshold,
+                    ignore_vks=ignore,
+                ):
+                    self.detect_takeover = False
+                    self._prev_touch_down = set()
+                    threading.Thread(target=self.on_takeover, daemon=True).start()
+                else:
+                    self._prev_touch_down = cur_down
                 self._last_mouse_pt = pt
             else:
                 self._last_mouse_pt = cursor_pos() if self.detect_takeover else None
+                if not self.detect_takeover:
+                    self._prev_touch_down = set()
 
             time.sleep(0.035)
 

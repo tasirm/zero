@@ -356,11 +356,21 @@ class ZeroEngine:
         self._worker: Optional[threading.Thread] = None
         self._confirm_lock = threading.Lock()
         self._pending_confirms: dict[str, tuple[threading.Event, list[bool]]] = {}
+        self._confirm_remember: dict[str, bool] = {}
+        self._confirm_meta: dict[str, dict[str, Any]] = {}
         self._spec_lock = threading.Lock()
         self._spec_frame: Optional[CapturedFrame] = None
         self._spec_hwnd = 0
         self._spec_ts = 0.0
         self._seq = 0
+        # Barge-in steering: generation increments on redirect so stale
+        # in-flight steps abort; pause_event holds the loop between steps.
+        self._generation = 0
+        self._gen_lock = threading.Lock()
+        self.pause_event = threading.Event()  # set = paused
+        self._live_frame: Optional[CapturedFrame] = None
+        self._live_frame_ts = 0.0
+        self._live_lock = threading.Lock()
 
     def stash_speculative_frame(self, frame: CapturedFrame, hwnd: int) -> None:
         """Cache a screenshot grabbed while STT runs so Vision step 0 starts instantly."""
@@ -432,6 +442,64 @@ class ZeroEngine:
             self._worker.join(timeout=1.5)
         self._worker = None
 
+    # -- barge-in steering -------------------------------------------------
+    @property
+    def generation(self) -> int:
+        with self._gen_lock:
+            return self._generation
+
+    def redirect(self, text: str) -> int:
+        """Cancel current task and queue the new one (barge-in redirect)."""
+        with self._gen_lock:
+            self._generation += 1
+            gen = self._generation
+        self.cancel_event.set()
+        self._release_confirms(False)
+        self.pause_event.clear()
+        # Drain queued stale tasks, then queue the redirect target. The
+        # worker clears cancel when it picks the new task up (see _worker_loop
+        # via send_task semantics: we clear here after a short grace in app).
+        try:
+            while True:
+                self._task_queue.get_nowait()
+        except queue.Empty:
+            pass
+        clean = (text or "").strip()
+        if clean and self._running:
+            self._task_queue.put(clean)
+        return gen
+
+    def pause_task(self) -> None:
+        self.pause_event.set()
+        self.on_event({"type": "computer.label.updated", "data": {"label": "Paused"}})
+
+    def resume_task(self) -> None:
+        self.pause_event.clear()
+        self.on_event({"type": "computer.label.updated", "data": {"label": "Working"}})
+
+    @property
+    def is_paused(self) -> bool:
+        return self.pause_event.is_set()
+
+    def queue_task(self, text: str) -> None:
+        clean = (text or "").strip()
+        if clean and self._running:
+            self._task_queue.put(clean)
+
+    # -- live feed keyframes ------------------------------------------------
+    def stash_live_frame(self, frame: CapturedFrame) -> None:
+        """Latest live-feed keyframe; step loop prefers it when fresh."""
+        with self._live_lock:
+            self._live_frame = frame
+            self._live_frame_ts = time.monotonic()
+
+    def consume_live_frame(self, max_age_s: float = 2.0) -> Optional[CapturedFrame]:
+        with self._live_lock:
+            fr, ts = self._live_frame, self._live_frame_ts
+        if fr is None or (time.monotonic() - ts) > max_age_s:
+            return None
+        return fr
+
     def send_task(self, text: str) -> None:
         clean = (text or "").strip()
         if not clean or not self._running:
@@ -439,12 +507,14 @@ class ZeroEngine:
         self.cancel_event.clear()
         self._task_queue.put(clean)
 
-    def send_confirm_reply(self, confirm_id: str, approved: bool) -> None:
+    def send_confirm_reply(self, confirm_id: str, approved: bool, remember: bool = False) -> None:
         with self._confirm_lock:
             entry = self._pending_confirms.get(confirm_id)
             if entry:
                 ev, box = entry
                 box.append(bool(approved))
+                if remember:
+                    self._confirm_remember[confirm_id] = True
                 ev.set()
 
     def send_escape_stop(self) -> None:
@@ -469,20 +539,32 @@ class ZeroEngine:
                 ev.set()
             self._pending_confirms.clear()
 
-    def _request_confirm(self, summary: str, timeout_s: int) -> bool:
+    def _request_confirm(
+        self, summary: str, timeout_s: int, *,
+        effect: str = "", app: str = "", learnable: bool = False,
+    ) -> bool:
         cid = "cfm_" + uuid.uuid4().hex[:12]
         ev = threading.Event()
         box: list[bool] = []
         with self._confirm_lock:
             self._pending_confirms[cid] = (ev, box)
+            self._confirm_meta[cid] = {"effect": effect, "app": app, "learnable": learnable}
         self.on_event({
             "type": "confirm.request",
-            "data": {"confirm_id": cid, "summary": summary, "countdown_s": timeout_s},
+            "data": {
+                "confirm_id": cid, "summary": summary, "countdown_s": timeout_s,
+                "effect": effect, "app": app, "learnable": bool(learnable),
+            },
         })
         ev.wait(timeout=max(5, timeout_s))
         with self._confirm_lock:
             self._pending_confirms.pop(cid, None)
         approved = bool(box and box[0])
+        with self._confirm_lock:
+            remember = bool(self._confirm_remember.pop(cid, False))
+            meta = self._confirm_meta.pop(cid, {})
+        if approved and remember and meta.get("learnable"):
+            self._learn_standing_rule(str(meta.get("effect") or ""), str(meta.get("app") or ""))
         try:  # secret-scrubbed audit timeline (policy decisions + approvals)
             from .config import CONFIG_DIR
             from .policy import AuditLog
@@ -495,6 +577,50 @@ class ZeroEngine:
             pass
         return approved
 
+    def _learn_standing_rule(self, effect: str, app: str) -> None:
+        """Persist a learned allow-rule (control.py enforces never-critical)."""
+        try:
+            from .config import CONFIG_DIR
+            from .control import StandingRulesStore
+            from .policy import AuditLog, RiskTier, classify, ActionRequest
+
+            cfg = self.cfg_getter()
+            if not getattr(cfg, "standing_rules_enabled", True):
+                return
+            tier, eff = classify(ActionRequest(verb="click", effect=effect or "none", app=app))
+            store = StandingRulesStore(CONFIG_DIR / "standing_rules.json")
+            ok, reason = store.learn(
+                eff, app, tier,
+                explicit_opt_in=bool(getattr(cfg, "learn_from_approval_opt_in", False)),
+            )
+            AuditLog(CONFIG_DIR / "audit.jsonl").record({
+                "event": "standing_rule_learn", "effect": eff, "app": app,
+                "learned": ok, "reason": reason,
+            })
+            if ok:
+                self.on_event({"type": "say", "data": {
+                    "text": f"Remembered: always allow '{eff}' in {app or 'this app'}. "
+                            "Revoke anytime in Settings > Safety & Privacy."}})
+        except Exception:
+            pass
+
+    def _standing_rule_allows(self, effect: str, app: str) -> bool:
+        try:
+            from .config import CONFIG_DIR
+            from .control import StandingRulesStore
+
+            cfg = self.cfg_getter()
+            if not getattr(cfg, "standing_rules_enabled", True):
+                return False
+            store = StandingRulesStore(CONFIG_DIR / "standing_rules.json")
+            rule = store.match(effect, app)
+            if rule is not None:
+                store.record_use(effect, app)
+                return True
+        except Exception:
+            pass
+        return False
+
     def _worker_loop(self) -> None:
         while self._running:
             try:
@@ -503,6 +629,7 @@ class ZeroEngine:
                 continue
             if task is None:
                 break
+            self.cancel_event.clear()
             try:
                 self._run_task(task)
             except Exception as exc:
@@ -788,7 +915,15 @@ class ZeroEngine:
             self.on_event({"type": "computer.label.updated", "data": {"label": "Listening"}})
             return
 
+        task_generation = self.generation
         for step in range(_MAX_STEPS):
+            # Pause gate (barge-in pause / touch-pause): hold between steps,
+            # but never block stop/redirect.
+            while self.pause_event.is_set() and not self._is_cancelled() \
+                    and self.generation == task_generation:
+                time.sleep(0.08)
+            if self.generation != task_generation:
+                return  # redirected: stale task must not act further
             if self._is_cancelled():
                 self.on_event({"type": "computer.label.updated", "data": {"label": "Paused"}})
                 return
@@ -821,6 +956,9 @@ class ZeroEngine:
             dir_entries: list[str] = []
 
             spec_frame = self.consume_speculative_frame(pre_ax_hwnd) if (step == 0 and scope == "screen") else None
+            if spec_frame is None and scope == "screen":
+                # Live feed: fresh keyframe beats a new capture (faster react).
+                spec_frame = self.consume_live_frame()
 
             def _do_capture():
                 if spec_frame is not None:
@@ -1081,9 +1219,15 @@ class ZeroEngine:
                 # Sensitive actions confirm even in autonomous mode (ordinary actions stay instant).
                 # A per-effect policy override of "allow" is the only explicit opt-out.
                 _override = str(getattr(cfg, "policy_overrides", {}).get(step_effect, "")).lower()
+                if _override != "allow" and self._standing_rule_allows(step_effect, active_exe):
+                    _override = "allow"  # learned standing rule for this app+effect
                 if is_sensitive and cfg.confirmations and _override != "allow":
                     self.on_event({"type": "computer.label.updated", "data": {"label": "Waiting for you"}})
-                    if not self._request_confirm(f"Run sensitive action ({step_effect}): {line}", cfg.confirm_timeout_s):
+                    _learnable = step_effect not in ("pay", "delete", "send", "run", "upload", "type_secure")
+                    if not self._request_confirm(
+                        f"Run sensitive action ({step_effect}): {line}", cfg.confirm_timeout_s,
+                        effect=step_effect, app=active_exe, learnable=_learnable,
+                    ):
                         self.on_event({"type": "computer.label.updated", "data": {"label": "Paused"}})
                         return
                     self.on_event({"type": "computer.label.updated", "data": {"label": "Working"}})

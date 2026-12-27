@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -617,6 +618,93 @@ class SettingsDialog(QDialog):
         self.blocked_apps_edit.setPlaceholderText("e.g. chase, bank, payroll, keepass, admin portal")
         layout.addWidget(self.blocked_apps_edit)
 
+        # ---- Live guide/control bundle ----
+        live_lbl = QLabel("Live guide & control (barge-in · guide · dry-run · touch-pause · live feed)")
+        live_lbl.setStyleSheet("font-weight: 700; font-size: 12px;")
+        layout.addWidget(live_lbl)
+
+        self.barge_in_chk = QCheckBox("Barge-in: interrupt / redirect / queue a running task by voice or text")
+        self.barge_in_chk.setChecked(getattr(self.cfg, "barge_in_enabled", True))
+        layout.addWidget(self.barge_in_chk)
+
+        self.touch_pause_chk = QCheckBox("Touch-to-pause: grabbing mouse/keyboard pauses Zero instantly")
+        self.touch_pause_chk.setChecked(getattr(self.cfg, "touch_pause_enabled", True))
+        layout.addWidget(self.touch_pause_chk)
+
+        self.guide_chk = QCheckBox("Guide mode: point & annotate without clicking (\"where is X?\", say \"next\")")
+        self.guide_chk.setChecked(getattr(self.cfg, "guide_mode_enabled", True))
+        layout.addWidget(self.guide_chk)
+
+        self.standing_chk = QCheckBox("Standing rules: learn \"always allow this in this app\" from approvals (never pay/delete/send/run/upload)")
+        self.standing_chk.setChecked(getattr(self.cfg, "standing_rules_enabled", True))
+        layout.addWidget(self.standing_chk)
+
+        self.learn_optin_chk = QCheckBox("Allow learning sensitive (non-critical) effects when I tick \"always allow\"")
+        self.learn_optin_chk.setChecked(getattr(self.cfg, "learn_from_approval_opt_in", False))
+        layout.addWidget(self.learn_optin_chk)
+
+        self.live_feed_chk = QCheckBox("Live desktop feed (Skydive-style, OFF by default — screen keyframes go to your configured provider)")
+        self.live_feed_chk.setChecked(getattr(self.cfg, "live_feed_enabled", False))
+        layout.addWidget(self.live_feed_chk)
+
+        live_row = QHBoxLayout()
+        live_row.addWidget(QLabel("Live mode:"))
+        self.live_mode_combo = QComboBox()
+        self.live_mode_combo.addItem("Keyframe (changed frames only — works with any vision model)", "keyframe")
+        self.live_mode_combo.addItem("Realtime stream (Gemini Live websocket; falls back to keyframe)", "realtime")
+        _lm = self.live_mode_combo.findData(getattr(self.cfg, "live_feed_mode", "keyframe"))
+        self.live_mode_combo.setCurrentIndex(max(0, _lm))
+        live_row.addWidget(self.live_mode_combo, 1)
+        layout.addLayout(live_row)
+
+        live_caps = QHBoxLayout()
+        live_caps.addWidget(QLabel("Max fps:"))
+        self.live_fps_spin = QDoubleSpinBox()
+        self.live_fps_spin.setRange(0.2, 10.0)
+        self.live_fps_spin.setSingleStep(0.5)
+        self.live_fps_spin.setValue(float(getattr(self.cfg, "live_feed_fps_cap", 2.0)))
+        live_caps.addWidget(self.live_fps_spin)
+        live_caps.addWidget(QLabel("Auto-stop (min):"))
+        self.live_mins_spin = QSpinBox()
+        self.live_mins_spin.setRange(1, 240)
+        self.live_mins_spin.setValue(int(getattr(self.cfg, "live_feed_max_minutes", 30)))
+        live_caps.addWidget(self.live_mins_spin)
+        live_caps.addWidget(QLabel("Frame budget:"))
+        self.live_budget_spin = QSpinBox()
+        self.live_budget_spin.setRange(10, 100000)
+        self.live_budget_spin.setValue(int(getattr(self.cfg, "live_feed_frame_budget", 600)))
+        live_caps.addWidget(self.live_budget_spin)
+        live_caps.addStretch()
+        layout.addLayout(live_caps)
+
+        live_note = QLabel(
+            "Live feed honesty: screenshot APIs cannot ingest true video tokens like Skydive. "
+            "Keyframe mode sends only changed frames/regions; realtime mode uses Gemini Live's "
+            "websocket when available. Local-only mode blocks cloud live feed; blocked apps pause it; "
+            "a red LIVE badge stays on screen while it runs."
+        )
+        live_note.setWordWrap(True)
+        live_note.setStyleSheet("color: #98A1B3; font-size: 11.5px;")
+        layout.addWidget(live_note)
+
+        # Standing rules + per-app permissions (inspect / revoke)
+        rules_lbl = QLabel("Learned standing rules & per-app permissions (select + Revoke to remove)")
+        rules_lbl.setStyleSheet("font-weight: 700; font-size: 12px;")
+        layout.addWidget(rules_lbl)
+        self.rules_list = QListWidget()
+        self.rules_list.setFixedHeight(84)
+        layout.addWidget(self.rules_list)
+        rules_row = QHBoxLayout()
+        revoke_btn = QPushButton("Revoke selected")
+        revoke_btn.clicked.connect(self._revoke_selected_rule)
+        rules_row.addWidget(revoke_btn)
+        refresh_rules_btn = QPushButton("Refresh")
+        refresh_rules_btn.clicked.connect(self._refresh_rules_list)
+        rules_row.addWidget(refresh_rules_btn)
+        rules_row.addStretch()
+        layout.addLayout(rules_row)
+        self._refresh_rules_list()
+
         warn = QFrame()
         warn.setObjectName("SubCard")
         wl = QVBoxLayout(warn)
@@ -632,7 +720,73 @@ class SettingsDialog(QDialog):
         wl.addWidget(wtxt)
         layout.addWidget(warn)
         layout.addStretch()
-        return w
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(w)
+        return scroll
+
+    # ---- standing rules / per-app permissions helpers ----
+    def _refresh_rules_list(self) -> None:
+        if not hasattr(self, "rules_list"):
+            return
+        self.rules_list.clear()
+        try:
+            from .control import AppPermissionStore, StandingRulesStore
+
+            for rule in StandingRulesStore(CONFIG_DIR / "standing_rules.json").list_rules():
+                effect = getattr(rule, "effect", None) or (rule.get("effect") if isinstance(rule, dict) else "")
+                app = getattr(rule, "app", None) or (rule.get("app") if isinstance(rule, dict) else "")
+                uses = getattr(rule, "uses", None) or (rule.get("uses", 0) if isinstance(rule, dict) else 0)
+                item = QListWidgetItem(f"✓ always allow '{effect}' in {app or 'any app'} (used {uses}×)")
+                item.setData(Qt.ItemDataRole.UserRole, ("rule", str(effect), str(app)))
+                self.rules_list.addItem(item)
+            perms = AppPermissionStore(CONFIG_DIR / "app_permissions.json")
+            entries = (
+                [{"app": a, **(v if isinstance(v, dict) else {"decision": v})}
+                 for a, v in perms.list_apps().items()]
+                if hasattr(perms, "list_apps") else []
+            )
+            for entry in entries or []:
+                if isinstance(entry, dict):
+                    app, decision = str(entry.get("app", "")), str(entry.get("decision", ""))
+                else:
+                    app = str(getattr(entry, "app", ""))
+                    decision = str(getattr(entry, "decision", getattr(entry, "value", "")))
+                if not app:
+                    continue
+                item = QListWidgetItem(f"🖥 {app}: {decision}")
+                item.setData(Qt.ItemDataRole.UserRole, ("perm", app, decision))
+                self.rules_list.addItem(item)
+        except Exception:
+            pass
+        if self.rules_list.count() == 0:
+            self.rules_list.addItem("No learned rules or per-app permissions yet.")
+
+    def _revoke_selected_rule(self) -> None:
+        item = self.rules_list.currentItem() if hasattr(self, "rules_list") else None
+        if item is None:
+            return
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if not data:
+            return
+        try:
+            from .control import AppPermissionStore, StandingRulesStore
+            from .policy import AuditLog
+
+            kind, a, b = data
+            if kind == "rule":
+                StandingRulesStore(CONFIG_DIR / "standing_rules.json").revoke(a, b)
+            else:
+                store = AppPermissionStore(CONFIG_DIR / "app_permissions.json")
+                if hasattr(store, "clear"):
+                    store.clear(a)
+                elif hasattr(store, "revoke"):
+                    store.revoke(a)
+            AuditLog(CONFIG_DIR / "audit.jsonl").record(
+                {"event": "standing_rule_revoke", "kind": kind, "a": a, "b": b})
+        except Exception:
+            pass
+        self._refresh_rules_list()
 
     # ---------------- Tab 4: Macros & Per-App Notes ----------------
     def _build_macros_tab(self) -> QWidget:
@@ -1279,6 +1433,16 @@ class SettingsDialog(QDialog):
         new_cfg.update_check_opt_in = self.update_chk.isChecked()
         new_cfg.crash_diagnostics_opt_in = self.crash_chk.isChecked()
         new_cfg.blocked_apps = [p.strip() for p in self.blocked_apps_edit.text().split(",") if p.strip()]
+        new_cfg.barge_in_enabled = self.barge_in_chk.isChecked()
+        new_cfg.touch_pause_enabled = self.touch_pause_chk.isChecked()
+        new_cfg.guide_mode_enabled = self.guide_chk.isChecked()
+        new_cfg.standing_rules_enabled = self.standing_chk.isChecked()
+        new_cfg.learn_from_approval_opt_in = self.learn_optin_chk.isChecked()
+        new_cfg.live_feed_enabled = self.live_feed_chk.isChecked()
+        new_cfg.live_feed_mode = str(self.live_mode_combo.currentData() or "keyframe")
+        new_cfg.live_feed_fps_cap = float(self.live_fps_spin.value())
+        new_cfg.live_feed_max_minutes = int(self.live_mins_spin.value())
+        new_cfg.live_feed_frame_budget = int(self.live_budget_spin.value())
 
         # Parse macros
         macros = []

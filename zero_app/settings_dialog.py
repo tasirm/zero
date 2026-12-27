@@ -8,7 +8,9 @@ import datetime
 from typing import Callable
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -66,6 +68,28 @@ TAB_TEACH = 5
 TAB_HISTORY = 6
 TAB_DIAGNOSTICS = 7
 TAB_ABOUT = 8
+
+
+def left_aligned_geometry(available, size, margin: int = 12):
+    """Geometry for a dialog flush to the left of a screen's available area.
+
+    ``available`` is (x, y, width, height) of the screen's available
+    geometry (taskbar excluded); ``size`` is the dialog's (width, height).
+    Returns (x, y, width, height): left edge + ``margin``, vertically
+    centred, size clamped so the dialog never goes off-screen (top-aligned
+    with ``margin`` when taller than the available area).
+    """
+    ax, ay, aw, ah = (int(v) for v in available)
+    w, h = (int(v) for v in size)
+    margin = max(0, int(margin))
+    w = max(1, min(w, aw - 2 * margin)) if aw > 2 * margin else max(1, aw)
+    h = max(1, min(h, ah - 2 * margin)) if ah > 2 * margin else max(1, ah)
+    x = ax + margin if aw > 2 * margin else ax
+    if h >= ah - 2 * margin:
+        y = ay + margin if ah > 2 * margin else ay
+    else:
+        y = ay + (ah - h) // 2
+    return (x, y, w, h)
 
 
 class _TeachTabWidget(QWidget):
@@ -168,6 +192,45 @@ class SettingsDialog(QDialog):
         save_btn.clicked.connect(self._save)
         foot.addWidget(save_btn)
         root.addLayout(foot)
+
+    # ---------------- Window placement: left side of screen ----------------
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        super().showEvent(event)
+        self._position_on_left()
+
+    def _position_on_left(self) -> None:
+        """Open flush to the left edge of the relevant screen.
+
+        Screen choice: the parent window's screen (popover) when known,
+        else the screen under the cursor, else the primary screen.
+        Uses available geometry so the taskbar is respected, and clamps
+        the dialog size so it never goes off-screen.
+        """
+        app = QApplication.instance()
+        if app is None:
+            return
+        screen = None
+        parent = self.parentWidget()
+        if parent is not None:
+            try:
+                screen = parent.screen()
+            except Exception:
+                screen = None
+        if screen is None:
+            screen = app.screenAt(QCursor.pos())
+        if screen is None:
+            screen = app.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        size = self.size()
+        x, y, w, h = left_aligned_geometry(
+            (avail.x(), avail.y(), avail.width(), avail.height()),
+            (size.width(), size.height()),
+        )
+        if (w, h) != (size.width(), size.height()):
+            self.resize(w, h)
+        self.move(x, y)
 
     # ---------------- Tab 0: Models & $0 Free-Tier Guard ----------------
     def _build_models_tab(self) -> QWidget:
@@ -880,9 +943,9 @@ class SettingsDialog(QDialog):
         # Left: saved skills
         left = QVBoxLayout()
         left.setSpacing(8)
-        saved_lbl = QLabel("Your taught skills")
-        saved_lbl.setStyleSheet("font-weight: 600; font-size: 12px;")
-        left.addWidget(saved_lbl)
+        self.teach_count_lbl = QLabel("Your taught skills (0 total)")
+        self.teach_count_lbl.setStyleSheet("font-weight: 600; font-size: 12px;")
+        left.addWidget(self.teach_count_lbl)
         self.teach_list = QListWidget()
         if getattr(self.cfg, "theme", "dark") == "dark":
             self.teach_list.setStyleSheet(
@@ -894,7 +957,8 @@ class SettingsDialog(QDialog):
         left.addWidget(self.teach_list, 1)
         self.teach_empty_lbl = QLabel(
             "No skills taught yet.\nFill in the form on the right and press "
-            "“Save Skill” — it will appear here."
+            "“Save Skill”, or Import… a .zero-skill / .zip pack — imported "
+            "skills are saved automatically."
         )
         self.teach_empty_lbl.setWordWrap(True)
         self.teach_empty_lbl.setStyleSheet("color: #98A1B3; font-size: 11.5px;")
@@ -923,7 +987,8 @@ class SettingsDialog(QDialog):
         import_btn = QPushButton("Import…")
         import_btn.setToolTip(
             "Import one or many .zero-skill files, or a .zip skill pack. "
-            "You can also drag files onto this tab.")
+            "Imported skills are saved automatically — no need to press "
+            "Save Skill. You can also drag files onto this tab.")
         import_btn.clicked.connect(lambda: self.import_skill_file())
         left_btns2.addWidget(import_btn)
         delete_btn = QPushButton("Delete")
@@ -1026,6 +1091,10 @@ class SettingsDialog(QDialog):
             self._format_step(i, step) for i, step in enumerate(recorder.steps, 1)
         ))
 
+    @staticmethod
+    def _skills_total_phrase(total: int) -> str:
+        return f"{total} skill total" if total == 1 else f"{total} skills total"
+
     def refresh_teach_skills(self, select_name: str | None = None) -> None:
         store = self._get_skill_store()
         self.teach_list.blockSignals(True)
@@ -1046,7 +1115,9 @@ class SettingsDialog(QDialog):
             if select_name and name == select_name:
                 self.teach_list.setCurrentItem(item)
         self.teach_list.blockSignals(False)
-        self.teach_empty_lbl.setVisible(self.teach_list.count() == 0)
+        total = self.teach_list.count()
+        self.teach_count_lbl.setText(f"Your taught skills ({total} total)")
+        self.teach_empty_lbl.setVisible(total == 0)
         if select_name:
             self._on_teach_selection(self.teach_list.currentItem(), None)
 
@@ -1131,7 +1202,10 @@ class SettingsDialog(QDialog):
         if deleted:
             self._clear_teach_form()
             self.refresh_teach_skills()
-            self.teach_status_lbl.setText(f"Deleted “{name}”.")
+            total = self.teach_list.count()
+            self.teach_status_lbl.setText(
+                f"Deleted “{name}” — {self._skills_total_phrase(total)}."
+            )
         return deleted
 
     def export_selected_skill(self, path: str | None = None) -> str:
@@ -1174,7 +1248,16 @@ class SettingsDialog(QDialog):
         if result.imported:
             self.refresh_teach_skills(select_name=result.imported[0])
         icon = "✅ " if result.imported else "⚠ "
-        self.teach_status_lbl.setText(icon + result.summary())
+        status = icon + result.summary()
+        if result.imported:
+            # import_skills() already persisted each skill to the store;
+            # say so explicitly so nobody hunts for a Save button.
+            total = self.teach_list.count()
+            status += (
+                f" Saved automatically — {self._skills_total_phrase(total)}; "
+                "they'll be there next launch."
+            )
+        self.teach_status_lbl.setText(status)
         if result.errors and not result.imported:
             QMessageBox.warning(
                 self, "Import failed",
@@ -1197,9 +1280,12 @@ class SettingsDialog(QDialog):
             return False
         self._get_skill_store().save(workflow)
         self.refresh_teach_skills(select_name=workflow.name)
+        total = self.teach_list.count()
         self.teach_status_lbl.setText(
             f"✅ Imported “{workflow.name}” ({len(workflow.steps)} steps) — "
-            "integrity verified."
+            "integrity verified and saved automatically "
+            f"({self._skills_total_phrase(total)}; "
+            "it'll be there next launch)."
         )
         return True
 

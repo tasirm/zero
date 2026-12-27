@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased — Teach Mode count, import autosave, left-side Settings
+
+### Changed
+- **Teach Mode shows the total**: the skills list header now reads
+  "Your taught skills (N total)" and updates on save/import/delete;
+  import/delete status messages include the new total.
+- **Imported skills autosave — and say so**: single, multi, zip and
+  drag-and-drop imports already persisted to `~/.zero-ai/skills`
+  immediately; the status line now states "Saved automatically — N
+  skills total; they'll be there next launch" so nobody hunts for a
+  Save button. (Editing a skill in the form still needs Save Skill —
+  edits are never silently autosaved.)
+- **Settings opens on the left side of the screen**: flush to the left
+  edge of the relevant screen's available geometry (taskbar respected,
+  multi-monitor aware), vertically centred, size clamped to fit.
+
 ## Unreleased — Live Guide & Control
 
 ### Added

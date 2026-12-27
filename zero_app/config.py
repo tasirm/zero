@@ -279,10 +279,23 @@ class AppConfig:
     enable_icon_matching: bool = True  # Pure-Pillow icon/template & unlabeled button detection
 
     # Safety & Privacy
-    autonomous_mode: bool = True  # Skip ordinary permission prompts & act instantly
-    confirmations: bool = False
+    autonomous_mode: bool = True  # Ordinary actions act instantly; sensitive actions still confirm
+    confirmations: bool = True  # Confirm send/delete/pay/upload/run/agree even in autonomous mode
     blackout_password_managers: bool = True
-    redact_pii_in_ocr: bool = False  # Optional: mask emails & phone numbers in cloud screenshots
+    redact_pii_in_ocr: bool = True  # Mask emails & phone numbers in OCR before cloud upload (default on)
+    local_only_mode: bool = False  # Hard gate: no cloud providers for screenshot/audio/text
+    capture_consent_mode: str = "ask"  # ask | allow | deny for per-app screen capture consent
+    capture_allowed_apps: list[str] = field(default_factory=list)
+    capture_denied_apps: list[str] = field(default_factory=list)
+    data_flow_logging: bool = True  # Record which provider received screenshot/audio/text
+    audit_logging: bool = True  # Secret-scrubbed JSONL audit timeline of policy decisions/actions
+    mcp_write_policy: str = "confirm"  # confirm | deny | allow for MCP write tools
+    policy_overrides: dict[str, str] = field(default_factory=dict)  # effect -> allow|confirm|deny
+    memory_enabled: bool = True  # User-controlled approved preferences + searchable task history
+    teach_mode_enabled: bool = True  # Semantic workflow recording/replay + signed skills
+    update_check_opt_in: bool = False  # Opt-in GitHub Releases update checks (never auto-install)
+    update_channel: str = "stable"  # stable | prerelease
+    crash_diagnostics_opt_in: bool = False  # Opt-in redacted diagnostics bundles
     blocked_apps: list[str] = field(default_factory=list)  # Hands-off exe/title substrings
     privacy_accepted_for: list[str] = field(default_factory=list)
     pointer_tolerance: str = "normal"  # normal | assistive

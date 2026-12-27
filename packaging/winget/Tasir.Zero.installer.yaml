@@ -1,0 +1,24 @@
+# winget installer manifest template for Tasir.Zero.
+# Replace every __PLACEHOLDER__ before submitting; see README.md in this
+# folder. InstallerSha256 must be the SHA-256 of the exact installer file
+# at InstallerUrl (the .sha256 asset published with each GitHub Release).
+PackageIdentifier: Tasir.Zero
+PackageVersion: "__VERSION__"
+InstallerType: inno
+Scope: user
+UpgradeBehavior: install
+ReleaseDate: "__RELEASE_DATE_YYYY-MM-DD__"
+Installers:
+  - Architecture: x64
+    InstallerUrl: "https://github.com/tasirm/zero/releases/download/v__VERSION__/Zero-__VERSION__-setup.exe"
+    InstallerSha256: "__SHA256_OF_INSTALLER__"
+    InstallerSwitches:
+      Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+      SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART
+    AppsAndFeaturesEntries:
+      # Inno Setup uninstall key: {AppId}_is1 (AppId from packaging/zero.iss).
+      - ProductCode: "{6E3CDB08-3AC2-45E4-AA9E-AD70CC7CCBCC}_is1"
+        DisplayName: Zero
+        Publisher: Tasir
+ManifestType: installer
+ManifestVersion: 1.6.0

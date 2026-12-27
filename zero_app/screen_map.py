@@ -179,11 +179,34 @@ def dedupe_elements(elements: list[SceneElement], iou_threshold: float = 0.72) -
     return kept
 
 
+def ground_query(elements: list[SceneElement], query: str, action: str = "click"):
+    """Grounding v2 decision for a query: confident pick, or explicit
+    ambiguity/low-confidence instead of guessing (see zero_app.grounding)."""
+    from .grounding import ground
+
+    return ground(
+        [{"text": el.text, "role": el.role, "source": el.source,
+          "rect": el.rect, "confidence": el.confidence} for el in elements],
+        query, action=action,
+    )
+
+
 def match_elements(elements: list[SceneElement], query: str, min_score: int = 40) -> list[tuple[int, SceneElement]]:
-    """Return all elements matching query, sorted best-first."""
+    """Return all elements matching query, sorted best-first.
+
+    Legacy text scoring stays primary; Grounding v2's synonym/Hinglish
+    text score rescues labels the legacy scorer misses entirely
+    (e.g. query "bhejo" -> "Send", "band karo" -> "Close").
+    """
+    from .grounding import text_score as _grounding_text_score
+
     scored: list[tuple[int, SceneElement]] = []
     for el in elements:
         sc = score_text_match(el.text, query)
+        if sc < min_score:
+            g = _grounding_text_score(query, el.text)
+            if g >= 0.85:  # synonym-canonical / near-exact only
+                sc = max(sc, int(round(g * 90)))
         if sc >= min_score:
             scored.append((sc, el))
     scored.sort(

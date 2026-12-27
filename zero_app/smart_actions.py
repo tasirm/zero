@@ -26,6 +26,7 @@ from .credentials import get_keys, key_pool
 
 # Persistent keep-alive HTTP client for all direct AI text & vision helpers!
 _AI_CLIENT = httpx.Client(
+    trust_env=False,  # direct provider calls; ignore ambient proxy env (faster + robust)
     timeout=12.0,
     limits=httpx.Limits(max_connections=8, max_keepalive_connections=6, keepalive_expiry=120.0),
 )

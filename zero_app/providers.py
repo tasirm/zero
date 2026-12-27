@@ -138,7 +138,34 @@ def call_vision_provider(
     Returns (raw_text_or_tool_json, error_message, last_http_status).
     """
     vendor, model = split_provider(provider_spec)
+    # Privacy hard gate: local-only mode blocks every cloud provider, and a
+    # "custom" endpoint only counts as local when it is on loopback/LAN-localhost.
+    if getattr(cfg, "local_only_mode", False):
+        _base = (cfg.custom_llm_base_url or "").lower()
+        _custom_local = any(h in _base for h in ("127.0.0.1", "localhost", "[::1]"))
+        _is_local = vendor in ("ollama", "lmstudio", "fake", "local") or (
+            vendor in ("custom", "vllm") and _custom_local
+        )
+        if not _is_local:
+            return "", (
+                f"Local-only mode blocked cloud provider '{provider_spec}'. "
+                "Switch to Ollama/LM Studio/a localhost custom endpoint or disable local-only mode."
+            ), 0
     img_b64 = base64.b64encode(img_jpeg).decode("ascii") if img_jpeg else ""
+
+    # Data-flow ledger: metadata only (provider/modality/bytes), never payloads.
+    if getattr(cfg, "data_flow_logging", True):
+        try:
+            from .config import CONFIG_DIR
+            from .privacy import DataFlowLedger
+
+            DataFlowLedger(CONFIG_DIR / "data-flow.jsonl").record(
+                provider_spec, "vision", "screenshot" if img_jpeg else "text",
+                len(img_jpeg or b"") + len(user_prompt or ""),
+                base_url=cfg.custom_llm_base_url or None,
+            )
+        except Exception:
+            pass
 
     if vendor == "ollama":
         url = "http://127.0.0.1:11434/api/chat"

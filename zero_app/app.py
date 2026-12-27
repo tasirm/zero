@@ -243,7 +243,8 @@ class ZeroController:
         )
         tray_menu.addSeparator()
         tray_menu.addAction("Settings & API Keys...", lambda: self.open_settings(0))
-        tray_menu.addAction("About Zero...", lambda: self.open_settings(7))
+        tray_menu.addAction("Teach Mode...", lambda: self.open_settings(5))
+        tray_menu.addAction("About Zero...", lambda: self.open_settings(8))
         tray_menu.addAction("Restart Brain", self.restart_brain_async)
         tray_menu.addSeparator()
         tray_menu.addAction("Quit Zero", self.quit)
@@ -928,7 +929,7 @@ class ZeroController:
         # 0.8961) ZERO SELF COMMANDS ("Click on settings in Zero.", "open api keys in zero") — 0 API!
         if intent and intent.kind == "self_command":
             act = str(intent.args.get("action") or "settings")
-            tab_idx = {"settings": 0, "keys": 1, "models": 2}.get(act, 0)
+            tab_idx = {"settings": 0, "keys": 1, "models": 0, "teach": 5}.get(act, 0)
             self.open_settings(tab_idx)
             self.popover.add_step(f"⚡ Opened Zero {act.title()}  (0 API)", "#34C77B")
             self.quota.record_request(self._active_provider, instant=True)
@@ -2361,6 +2362,16 @@ class ZeroController:
         self.overlay.handle_overlay_event({"kind": "reticle", "x": cx, "y": cy, "label": label, "color": "#38BDF8", "ttl_ms": 5000})
         self.overlay.handle_overlay_event({"kind": "move_companion", "x": cx, "y": cy, "label": "", "ghost": False})
 
+    def _run_taught_skill(self, commands: list[str]) -> None:
+        """Run a taught skill: each step goes through submit_task, i.e. the
+        normal routing + policy/confirmation path — never a bypass."""
+        steps = [c.strip() for c in commands if c and c.strip()]
+        if not steps:
+            return
+        self.popover.add_step(f"🎓 Running taught skill ({len(steps)} steps)", "#34C77B")
+        for command in steps:
+            self.submit_task(command)
+
     def open_settings(self, tab_index: int = 0) -> None:
         try:
             dlg = SettingsDialog(
@@ -2375,6 +2386,7 @@ class ZeroController:
                 routines_list=self.routines.list_names(),
                 on_test_calibration=self.test_pointer_calibration,
                 on_rerun_task=self.submit_task,
+                on_run_skill=self._run_taught_skill,
             )
             dlg.exec()
         except Exception as exc:

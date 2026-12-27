@@ -469,6 +469,61 @@ def focus_window(hwnd: int) -> bool:
         return False
 
 
+
+def is_window_maximized(hwnd: int) -> bool:
+    """True when hwnd is maximized (IsZoomed). False off-Windows."""
+    if sys.platform != "win32" or user32 is None or not hwnd:
+        return False
+    try:
+        return bool(user32.IsZoomed(int(hwnd)))
+    except Exception:
+        return False
+
+
+def dpi_scale_for_window(hwnd: int) -> float:
+    """Window DPI scale (1.0 = 96 DPI). 1.0 off-Windows/on failure."""
+    if sys.platform != "win32" or user32 is None or not hwnd:
+        return 1.0
+    try:
+        dpi = int(user32.GetDpiForWindow(int(hwnd)) or 96)
+        return dpi / 96.0 if dpi > 0 else 1.0
+    except Exception:
+        return 1.0
+
+
+def window_at_point(x: int, y: int) -> Optional[WindowInfo]:
+    """Topmost visible non-Zero window containing physical point (x, y)."""
+    for w in list_visible_windows():
+        l, t, r, b = w.rect
+        if l <= int(x) < r and t <= int(y) < b:
+            return w
+    return None
+
+
+def mapped_window_context(x: int, y: int) -> dict:
+    """Context dict for recording a mapped tap at (x, y).
+
+    Keys: rect, title, app (exe), maximized, screen_size, dpi_scale, hwnd.
+    Falls back to primary-screen rect off-Windows so UI/tests still work.
+    """
+    w = window_at_point(x, y) if sys.platform == "win32" else None
+    if w is not None:
+        mon = monitor_rect_for_window(w.hwnd)
+        return {"hwnd": w.hwnd, "rect": w.rect, "title": w.title,
+                "app": w.exe, "maximized": is_window_maximized(w.hwnd),
+                "screen_size": (mon[2], mon[3]),
+                "dpi_scale": dpi_scale_for_window(w.hwnd)}
+    if sys.platform == "win32" and user32 is not None:
+        mon = monitor_rect_for_point(x, y)
+        rect = (mon[0], mon[1], mon[0] + mon[2], mon[1] + mon[3])
+        return {"hwnd": 0, "rect": rect, "title": "", "app": "",
+                "maximized": False, "screen_size": (mon[2], mon[3]),
+                "dpi_scale": 1.0}
+    return {"hwnd": 0, "rect": (0, 0, 1920, 1080), "title": "", "app": "",
+            "maximized": False, "screen_size": (1920, 1080),
+            "dpi_scale": 1.0}
+
+
 def is_desktop_foreground() -> bool:
     """Return True when Windows desktop shell (Progman/WorkerW) is the foreground window."""
     if sys.platform != "win32" or user32 is None:

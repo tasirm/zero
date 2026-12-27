@@ -33,6 +33,11 @@ from typing import Any, Iterable, Mapping, Optional, Sequence, Union
 
 __all__ = [
     "SemanticStep",
+    "MappedPoint",
+    "normalize_point",
+    "scale_mapped_point",
+    "mapped_click_step",
+    "MappedRecorder",
     "TeachWorkflow",
     "TeachRecorder",
     "parse_command",
@@ -64,10 +69,10 @@ SKILL_FORMAT_VERSION = 1
 SKILL_SUFFIX = ".zero-skill"
 
 # Actions a semantic step can carry.
-ACTIONS = ("open", "click", "type", "press", "scroll", "wait", "say", "send")
+ACTIONS = ("open", "click", "click_at", "type", "press", "scroll", "scroll_at", "wait", "say", "send")
 
 # Actions that do not need a screen element to be replayed.
-_NO_TARGET_ACTIONS = frozenset({"wait", "say", "press", "scroll"})
+_NO_TARGET_ACTIONS = frozenset({"wait", "say", "press", "scroll", "click_at", "scroll_at"})
 
 # ---------------------------------------------------------------------------
 # Command parsing (English + Hinglish)
@@ -147,6 +152,114 @@ def _detect_app(text_norm: str) -> str:
     return ""
 
 
+
+@dataclass
+class MappedPoint:
+    """Exact tapped point, stored absolute + normalized to its window.
+
+    ``rel_x``/``rel_y`` are 0..1 fractions of ``window_rect`` so replay can
+    scale to the current maximized window even if resolution/DPI changed.
+    """
+
+    x: int
+    y: int
+    rel_x: float
+    rel_y: float
+    window_rect: tuple[int, int, int, int]
+    window_title: str = ""
+    app: str = ""  # process exe, e.g. "chrome.exe"
+    screen_size: tuple[int, int] = (0, 0)
+    dpi_scale: float = 1.0
+    maximized: bool = False
+    zoom_percent: int = 100  # mapped skills assume window zoom 100%
+
+    def __post_init__(self) -> None:
+        self.x, self.y = int(self.x), int(self.y)
+        self.rel_x = max(0.0, min(1.0, float(self.rel_x)))
+        self.rel_y = max(0.0, min(1.0, float(self.rel_y)))
+        r = tuple(int(v) for v in self.window_rect)
+        if len(r) != 4:
+            raise ValueError("window_rect must have 4 coordinates")
+        self.window_rect = r  # type: ignore[assignment]
+        ss = tuple(int(v) for v in (self.screen_size or (0, 0)))
+        self.screen_size = (ss + (0, 0))[:2]  # type: ignore[assignment]
+        self.dpi_scale = float(self.dpi_scale) or 1.0
+        self.maximized = bool(self.maximized)
+        self.zoom_percent = int(self.zoom_percent or 100)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"x": self.x, "y": self.y, "rel_x": self.rel_x,
+                "rel_y": self.rel_y, "window_rect": list(self.window_rect),
+                "window_title": self.window_title, "app": self.app,
+                "screen_size": list(self.screen_size),
+                "dpi_scale": self.dpi_scale, "maximized": self.maximized,
+                "zoom_percent": self.zoom_percent}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "MappedPoint":
+        return cls(x=int(data.get("x", 0)), y=int(data.get("y", 0)),
+                   rel_x=float(data.get("rel_x", 0.0)),
+                   rel_y=float(data.get("rel_y", 0.0)),
+                   window_rect=tuple(data.get("window_rect") or (0, 0, 0, 0)),  # type: ignore[arg-type]
+                   window_title=str(data.get("window_title", "")),
+                   app=str(data.get("app", "")),
+                   screen_size=tuple(data.get("screen_size") or (0, 0)),  # type: ignore[arg-type]
+                   dpi_scale=float(data.get("dpi_scale", 1.0)),
+                   maximized=bool(data.get("maximized", False)),
+                   zoom_percent=int(data.get("zoom_percent", 100) or 100))
+
+
+def normalize_point(x: int, y: int,
+                    rect: Sequence[int]) -> tuple[float, float]:
+    """Absolute point -> 0..1 fractions of rect (clamped)."""
+    left, top, right, bottom = (int(v) for v in rect)
+    w, h = max(1, right - left), max(1, bottom - top)
+    return (max(0.0, min(1.0, (int(x) - left) / w)),
+            max(0.0, min(1.0, (int(y) - top) / h)))
+
+
+def scale_mapped_point(point: MappedPoint,
+                       current_rect: Sequence[int]) -> tuple[int, int]:
+    """Resolve a mapped point against the current window rect.
+
+    Exact absolute coordinates when the window rect is unchanged; otherwise
+    normalized scaling (handles resolution/DPI/monitor-offset changes),
+    clamped inside the current rect.
+    """
+    rect = tuple(int(v) for v in current_rect)
+    if rect == point.window_rect:
+        return point.x, point.y
+    left, top, right, bottom = rect
+    x = left + point.rel_x * max(1, right - left)
+    y = top + point.rel_y * max(1, bottom - top)
+    return (max(left, min(right - 1, int(round(x)))),
+            max(top, min(bottom - 1, int(round(y)))))
+
+
+def mapped_click_step(label: str, x: int, y: int,
+                      window_rect: Sequence[int], *, app: str = "",
+                      window_title: str = "",
+                      screen_size: Sequence[int] = (0, 0),
+                      dpi_scale: float = 1.0, maximized: bool = False,
+                      zoom_percent: int = 100,
+                      action: str = "click_at", value: str = "") -> SemanticStep:
+    """Build a mapped click/scroll step from a tapped point."""
+    rect = tuple(int(v) for v in window_rect)
+    rel_x, rel_y = normalize_point(x, y, rect)
+    point = MappedPoint(x=int(x), y=int(y), rel_x=rel_x, rel_y=rel_y,
+                        window_rect=rect, window_title=window_title,
+                        app=app, screen_size=tuple(screen_size),  # type: ignore[arg-type]
+                        dpi_scale=dpi_scale, maximized=maximized,
+                        zoom_percent=zoom_percent)
+    label = (label or "mapped point").strip()
+    verb = "scroll at" if action == "scroll_at" else "click"
+    return SemanticStep(
+        intent=f"{verb} {label} at {int(x)},{int(y)}", action=action,
+        app=app, element_text=label, value=value,
+        fallback_rect=rect, fallback_center=(int(x), int(y)),
+        mapped=point, origin="mapped")
+
+
 @dataclass
 class SemanticStep:
     """One taught step: intent + semantic target + coordinate fallback."""
@@ -162,6 +275,8 @@ class SemanticStep:
     confidence: float = 1.0
     wait_for: str = ""
     verify: str = ""
+    mapped: Optional[MappedPoint] = None
+    origin: str = "semantic"  # "semantic" | "mapped"
 
     def __post_init__(self) -> None:
         self.action = (self.action or "click").strip().lower()
@@ -178,10 +293,20 @@ class SemanticStep:
                 raise ValueError("fallback_center must have 2 coordinates")
             self.fallback_center = c  # type: ignore[assignment]
         self.confidence = max(0.0, min(1.0, float(self.confidence)))
+        if isinstance(self.mapped, Mapping):
+            self.mapped = MappedPoint.from_dict(self.mapped)
+        if self.mapped is not None and self.origin == "semantic":
+            self.origin = "mapped"
 
     @property
     def needs_element(self) -> bool:
+        if self.mapped is not None:
+            return False
         return bool(self.element_text) and self.action not in _NO_TARGET_ACTIONS
+
+    @property
+    def is_mapped(self) -> bool:
+        return self.mapped is not None or self.origin == "mapped"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -196,6 +321,8 @@ class SemanticStep:
             "confidence": self.confidence,
             "wait_for": self.wait_for,
             "verify": self.verify,
+            "mapped": self.mapped.to_dict() if self.mapped else None,
+            "origin": self.origin,
         }
 
     @classmethod
@@ -212,6 +339,9 @@ class SemanticStep:
             confidence=float(data.get("confidence", 1.0)),
             wait_for=str(data.get("wait_for", "")),
             verify=str(data.get("verify", "")),
+            mapped=(MappedPoint.from_dict(data["mapped"])
+                    if isinstance(data.get("mapped"), Mapping) else None),
+            origin=str(data.get("origin", "semantic")),
         )
 
 
@@ -447,6 +577,32 @@ class TeachRecorder:
         self.steps.append(step)
         return step
 
+    def add_mapped_tap(self, label: str, x: int, y: int,
+                       window_rect: Sequence[int], **kw: Any) -> SemanticStep:
+        step = mapped_click_step(label, x, y, window_rect, **kw)
+        self.steps.append(step)
+        return step
+
+    def add_type_step(self, text: str) -> SemanticStep:
+        step = SemanticStep(intent=f"type {text}", action="type",
+                            value=text, origin="mapped")
+        self.steps.append(step)
+        return step
+
+    def add_press_step(self, combo: str) -> SemanticStep:
+        combo = (combo or "").strip().lower()
+        step = SemanticStep(intent=f"press {combo}", action="press",
+                            value=combo, origin="mapped")
+        self.steps.append(step)
+        return step
+
+    def add_wait_step(self, seconds: float) -> SemanticStep:
+        secs = max(0.0, float(seconds))
+        step = SemanticStep(intent=f"wait {secs:g} seconds", action="wait",
+                            value=f"{secs:g}", origin="mapped")
+        self.steps.append(step)
+        return step
+
     def build(self) -> TeachWorkflow:
         return TeachWorkflow(name=self.name, steps=list(self.steps),
                              description=self.description,
@@ -460,6 +616,74 @@ class TeachRecorder:
             if isinstance(s, Mapping) and str(s.get("text", "")).strip():
                 rec.add_history_step(s)
         return rec.build()
+
+
+class MappedRecorder:
+    """State machine for tap-by-tap mapped recording (pure, testable).
+
+    Sequence: tap -> (label) -> type/press/wait -> tap ...  Steps can be
+    deleted/reordered before building the workflow.
+    """
+
+    def __init__(self, name: str = "", description: str = "") -> None:
+        self.name = name
+        self.description = description
+        self.steps: list[SemanticStep] = []
+        self.pending_label: str = ""
+
+    def set_label(self, label: str) -> None:
+        self.pending_label = (label or "").strip()
+
+    def tap(self, x: int, y: int, window_rect: Sequence[int],
+            label: str = "", **kw: Any) -> SemanticStep:
+        step = mapped_click_step(label or self.pending_label or "mapped point",
+                                 x, y, window_rect, **kw)
+        self.steps.append(step)
+        self.pending_label = ""
+        return step
+
+    def type_text(self, text: str) -> SemanticStep:
+        step = SemanticStep(intent=f"type {text}", action="type",
+                            value=text, origin="mapped")
+        self.steps.append(step)
+        return step
+
+    def press(self, combo: str) -> SemanticStep:
+        combo = (combo or "").strip().lower()
+        step = SemanticStep(intent=f"press {combo}", action="press",
+                            value=combo, origin="mapped")
+        self.steps.append(step)
+        return step
+
+    def wait(self, seconds: float) -> SemanticStep:
+        secs = max(0.0, float(seconds))
+        step = SemanticStep(intent=f"wait {secs:g} seconds", action="wait",
+                            value=f"{secs:g}", origin="mapped")
+        self.steps.append(step)
+        return step
+
+    def delete(self, index: int) -> bool:
+        if 0 <= index < len(self.steps):
+            del self.steps[index]
+            return True
+        return False
+
+    def move(self, index: int, delta: int) -> bool:
+        target = index + delta
+        if 0 <= index < len(self.steps) and 0 <= target < len(self.steps):
+            self.steps[index], self.steps[target] = \
+                self.steps[target], self.steps[index]
+            return True
+        return False
+
+    def clear(self) -> None:
+        self.steps.clear()
+        self.pending_label = ""
+
+    def build(self, name: str = "", description: str = "") -> TeachWorkflow:
+        return TeachWorkflow(name=name or self.name or "untitled",
+                             steps=list(self.steps),
+                             description=description or self.description)
 
 
 def record_from_routine(name: str, routine_steps: Sequence[Mapping[str, Any]],
@@ -511,9 +735,14 @@ class ResolvedStep:
     needs_confirmation: bool = False
     candidates: list[tuple[float, dict[str, Any]]] = field(default_factory=list)
     reason: str = ""
+    point: Optional[tuple[int, int]] = None
+    needs_maximize: bool = False
+    warning: str = ""
 
     @property
     def target_center(self) -> Optional[tuple[int, int]]:
+        if self.point is not None:
+            return self.point
         if self.element is not None:
             center = _element_center(self.element)
             if center is not None:
@@ -559,6 +788,7 @@ def plan_replay(
     elements: Sequence[Mapping[str, Any]],
     min_score: float = 0.45,
     ambiguity_margin: float = 0.08,
+    current_window: Optional[Mapping[str, Any]] = None,
 ) -> ReplayPlan:
     """Resolve every workflow step against the current screen elements.
 
@@ -572,6 +802,34 @@ def plan_replay(
     els = [dict(el) for el in elements]
     plan = ReplayPlan(workflow_name=workflow.name)
     for step in workflow.steps:
+        if step.mapped is not None:
+            mp = step.mapped
+            cur_rect = None
+            cur_max = None
+            if current_window:
+                cur_rect = current_window.get("rect")
+                cur_max = current_window.get("maximized")
+            point = (scale_mapped_point(mp, cur_rect) if cur_rect
+                     else (mp.x, mp.y))
+            warning = ""
+            cur_zoom = current_window.get("zoom_percent") if current_window else None
+            if cur_zoom is not None and int(cur_zoom) != mp.zoom_percent:
+                warning = (f"window zoom is {int(cur_zoom)}%, mapped at "
+                           f"{mp.zoom_percent}%; reset zoom to "
+                           f"{mp.zoom_percent}% before replay")
+            if cur_rect and tuple(int(v) for v in cur_rect) != mp.window_rect:
+                warning = (warning + "; " if warning else "") + (
+                    "window size/position differs from recording; "
+                    "using normalized scaling")
+            plan.steps.append(ResolvedStep(
+                step=step, status="resolved", score=1.0, point=point,
+                needs_maximize=bool(mp.maximized and cur_max is False),
+                warning=warning,
+                reason=(f"mapped point {point[0]},{point[1]} "
+                        f"({mp.rel_x:.1%}, {mp.rel_y:.1%} of "
+                        f"{mp.app or mp.window_title or 'window'}"
+                        f"{', maximized' if mp.maximized else ''})")))
+            continue
         if not step.needs_element:
             plan.steps.append(ResolvedStep(
                 step=step, status="resolved", score=1.0,

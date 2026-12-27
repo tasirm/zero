@@ -7,7 +7,7 @@ from __future__ import annotations
 import datetime
 from typing import Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import (
     QApplication,
@@ -47,6 +47,7 @@ from .config import (
 from .credentials import _ensure_migrated, delete_key, get_key, key_pool, set_key
 from .quota import QuotaGuard
 from .teach_mode import (
+    MappedRecorder,
     SkillPackageError,
     SkillStore,
     TeachRecorder,
@@ -120,6 +121,62 @@ class _TeachTabWidget(QWidget):
             self._on_drop_files(paths)
 
 
+
+class _TapCaptureOverlay(QWidget):
+    """Full-screen transparent overlay capturing one mouse tap (Esc cancels)."""
+
+    def __init__(self, on_tap, on_cancel=None) -> None:
+        super().__init__(None)
+        self._on_tap = on_tap
+        self._on_cancel = on_cancel
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        label = QLabel(
+            "🎯 Tap the exact spot to map  ·  Esc cancels", self)
+        label.setStyleSheet(
+            "background: rgba(10,14,24,220); color: #F2F4F8; "
+            "font-size: 16px; font-weight: 600; padding: 10px 18px; "
+            "border-radius: 10px;")
+        label.adjustSize()
+        self._label = label
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.virtualGeometry()
+            self.setGeometry(geo)
+            self._label.move(
+                geo.x() + max(0, (geo.width() - self._label.width()) // 2),
+                geo.y() + 24)
+        super().showEvent(event)
+        self.activateWindow()
+        self.setFocus()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        from PySide6.QtGui import QColor, QPainter
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(56, 189, 248, 28))
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        pos = event.globalPosition().toPoint()
+        self.close()
+        if self._on_tap is not None:
+            self._on_tap(int(pos.x()), int(pos.y()))
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Escape:
+            self.close()
+            if self._on_cancel is not None:
+                self._on_cancel()
+        else:
+            super().keyPressEvent(event)
+
+
 class SettingsDialog(QDialog):
     def __init__(
         self,
@@ -152,6 +209,8 @@ class SettingsDialog(QDialog):
         self._skill_store_dir = skill_store_dir
         self._skill_store: SkillStore | None = None
         self._on_run_skill = on_run_skill
+        self._mapped_recorder = MappedRecorder()
+        self._tap_overlay = None
         self._key_inputs: dict[str, QLineEdit] = {}
         self._key_status: dict[str, QLabel] = {}
 
@@ -1017,7 +1076,7 @@ class SettingsDialog(QDialog):
         self.teach_commands_edit.setPlaceholderText(
             "open chrome\nclick search box\ntype weather today\npress enter"
         )
-        self.teach_commands_edit.setFixedHeight(110)
+        self.teach_commands_edit.setFixedHeight(80)
         self.teach_commands_edit.textChanged.connect(self._refresh_teach_preview)
         right.addWidget(self.teach_commands_edit)
 
@@ -1026,8 +1085,70 @@ class SettingsDialog(QDialog):
         right.addWidget(prev_lbl)
         self.teach_preview_edit = QPlainTextEdit()
         self.teach_preview_edit.setReadOnly(True)
-        self.teach_preview_edit.setFixedHeight(110)
+        self.teach_preview_edit.setFixedHeight(80)
         right.addWidget(self.teach_preview_edit)
+
+
+        # Mapped skills: tap exact points + keyboard steps between taps.
+        map_lbl = QLabel(
+            "🎯 Map by tapping — maximize the target window and set zoom to 100% first, name the "
+            "spot, tap it exactly, add typing/keys between taps:")
+        map_lbl.setWordWrap(True)
+        map_lbl.setStyleSheet("font-weight: 600; font-size: 12px;")
+        right.addWidget(map_lbl)
+        map_row = QHBoxLayout()
+        self.mapped_label_edit = QLineEdit()
+        self.mapped_label_edit.setPlaceholderText("Spot name, e.g. Send button")
+        map_row.addWidget(self.mapped_label_edit, 2)
+        self.map_tap_btn = QPushButton("🎯 Tap Point")
+        self.map_tap_btn.setToolTip(
+            "Overlay captures your next mouse tap anywhere on screen "
+            "(Esc cancels). Exact coordinates are saved.")
+        self.map_tap_btn.clicked.connect(lambda: self.start_mapping("click_at"))
+        map_row.addWidget(self.map_tap_btn)
+        scroll_btn = QPushButton("Tap Scroll Spot")
+        scroll_btn.clicked.connect(lambda: self.start_mapping("scroll_at"))
+        map_row.addWidget(scroll_btn)
+        right.addLayout(map_row)
+        kb_row = QHBoxLayout()
+        self.mapped_type_edit = QLineEdit()
+        self.mapped_type_edit.setPlaceholderText("Text to type…")
+        kb_row.addWidget(self.mapped_type_edit, 2)
+        type_btn = QPushButton("Add Type Step")
+        type_btn.clicked.connect(self.add_mapped_type_step)
+        kb_row.addWidget(type_btn)
+        self.mapped_key_edit = QLineEdit()
+        self.mapped_key_edit.setPlaceholderText("Key, e.g. enter / ctrl+s")
+        kb_row.addWidget(self.mapped_key_edit, 1)
+        key_btn = QPushButton("Add Key Step")
+        key_btn.clicked.connect(self.add_mapped_key_step)
+        kb_row.addWidget(key_btn)
+        right.addLayout(kb_row)
+        wait_row = QHBoxLayout()
+        self.mapped_wait_spin = QDoubleSpinBox()
+        self.mapped_wait_spin.setRange(0.1, 60.0)
+        self.mapped_wait_spin.setValue(1.0)
+        self.mapped_wait_spin.setSuffix(" s")
+        wait_row.addWidget(self.mapped_wait_spin)
+        wait_btn = QPushButton("Add Wait")
+        wait_btn.clicked.connect(self.add_mapped_wait_step)
+        wait_row.addWidget(wait_btn)
+        wait_row.addStretch()
+        for text, delta in (("↑", -1), ("↓", 1)):
+            b = QPushButton(text)
+            b.clicked.connect(lambda _=False, d=delta: self.move_mapped_step(d))
+            wait_row.addWidget(b)
+        del_step_btn = QPushButton("Delete Step")
+        del_step_btn.clicked.connect(self.delete_mapped_step)
+        wait_row.addWidget(del_step_btn)
+        right.addLayout(wait_row)
+        self.mapped_list = QListWidget()
+        self.mapped_list.setFixedHeight(84)
+        if getattr(self.cfg, "theme", "dark") == "dark":
+            self.mapped_list.setStyleSheet(
+                "QListWidget { background: #171B26; color: #F2F4F8; "
+                "border: 1px solid #2A3040; border-radius: 8px; }")
+        right.addWidget(self.mapped_list)
 
         right_btns = QHBoxLayout()
         new_btn = QPushButton("New Skill")
@@ -1054,6 +1175,15 @@ class SettingsDialog(QDialog):
     # -- Teach Mode helpers (also used by tests) --
     @staticmethod
     def _format_step(index: int, step) -> str:
+        if getattr(step, "mapped", None) is not None:
+            mp = step.mapped
+            verb = "scroll" if step.action == "scroll_at" else "click"
+            return (
+                f"{index}. 🎯 {verb} “{step.element_text}” @ {mp.x},{mp.y} "
+                f"({mp.rel_x:.1%}, {mp.rel_y:.1%} of "
+                f"{mp.app or mp.window_title or 'window'}"
+                f"{', maximized' if mp.maximized else ', NOT maximized'}"
+                f", zoom {mp.zoom_percent}%)")
         bits = [f"{index}. {step.action}"]
         if step.element_text:
             bits.append(f"“{step.element_text}”")
@@ -1069,26 +1199,31 @@ class SettingsDialog(QDialog):
         name = self.teach_name_edit.text().strip()
         lines = [ln.strip() for ln in
                  self.teach_commands_edit.toPlainText().splitlines() if ln.strip()]
-        if not name or not lines:
+        mapped_steps = list(self._mapped_recorder.steps)
+        if not name or (not lines and not mapped_steps):
             return None
         recorder = TeachRecorder(name, description=self.teach_desc_edit.text().strip())
         for line in lines:
             recorder.add_command(line)
+        for step in mapped_steps:
+            recorder.add_step(step)
         return recorder.build()
 
     def _refresh_teach_preview(self) -> None:
         lines = [ln.strip() for ln in
                  self.teach_commands_edit.toPlainText().splitlines() if ln.strip()]
-        if not lines:
+        mapped_steps = list(self._mapped_recorder.steps)
+        if not lines and not mapped_steps:
             self.teach_preview_edit.setPlainText(
-                "Type steps on the left of this preview — each line becomes one step here."
+                "Type steps above or map points by tapping — each step appears here."
             )
             return
         recorder = TeachRecorder(self.teach_name_edit.text().strip() or "skill")
         for line in lines:
             recorder.add_command(line)
+        all_steps = list(recorder.steps) + mapped_steps
         self.teach_preview_edit.setPlainText("\n".join(
-            self._format_step(i, step) for i, step in enumerate(recorder.steps, 1)
+            self._format_step(i, step) for i, step in enumerate(all_steps, 1)
         ))
 
     @staticmethod
@@ -1149,9 +1284,16 @@ class SettingsDialog(QDialog):
             return
         self.teach_name_edit.setText(workflow.name)
         self.teach_desc_edit.setText(workflow.description)
+        self._mapped_recorder.clear()
         self.teach_commands_edit.blockSignals(True)
-        self.teach_commands_edit.setPlainText("\n".join(workflow.intents))
+        if any(step.is_mapped for step in workflow.steps):
+            # Preserve exact mapped order in the draft list.
+            self._mapped_recorder.steps = list(workflow.steps)
+            self.teach_commands_edit.setPlainText("")
+        else:
+            self.teach_commands_edit.setPlainText("\n".join(workflow.intents))
         self.teach_commands_edit.blockSignals(False)
+        self._refresh_mapped_list()
         self._refresh_teach_preview()
         self.teach_status_lbl.setText(
             f"Loaded “{workflow.name}” ({len(workflow.steps)} steps). "
@@ -1163,9 +1305,134 @@ class SettingsDialog(QDialog):
         self.teach_name_edit.clear()
         self.teach_desc_edit.clear()
         self.teach_commands_edit.clear()
+        self._mapped_recorder.clear()
+        if hasattr(self, "mapped_list"):
+            self._refresh_mapped_list()
         self.teach_status_lbl.setText("")
         self._refresh_teach_preview()
         self.teach_name_edit.setFocus()
+
+
+    # -- Mapped skills (tap exact points + keyboard steps) --
+    def _refresh_mapped_list(self) -> None:
+        if not hasattr(self, "mapped_list"):
+            return
+        current = self.mapped_list.currentRow()
+        self.mapped_list.clear()
+        for i, step in enumerate(self._mapped_recorder.steps, 1):
+            self.mapped_list.addItem(self._format_step(i, step))
+        if 0 <= current < self.mapped_list.count():
+            self.mapped_list.setCurrentRow(current)
+
+    def add_mapped_type_step(self) -> bool:
+        text = self.mapped_type_edit.text()
+        if not text:
+            self.teach_status_lbl.setText("Type the text first, then Add Type Step.")
+            return False
+        self._mapped_recorder.type_text(text)
+        self.mapped_type_edit.clear()
+        self._refresh_mapped_list()
+        self._refresh_teach_preview()
+        return True
+
+    def add_mapped_key_step(self) -> bool:
+        combo = self.mapped_key_edit.text().strip()
+        if not combo:
+            self.teach_status_lbl.setText("Enter a key (e.g. enter or ctrl+s) first.")
+            return False
+        self._mapped_recorder.press(combo)
+        self.mapped_key_edit.clear()
+        self._refresh_mapped_list()
+        self._refresh_teach_preview()
+        return True
+
+    def add_mapped_wait_step(self) -> bool:
+        self._mapped_recorder.wait(float(self.mapped_wait_spin.value()))
+        self._refresh_mapped_list()
+        self._refresh_teach_preview()
+        return True
+
+    def delete_mapped_step(self) -> bool:
+        row = self.mapped_list.currentRow()
+        if row < 0 or not self._mapped_recorder.delete(row):
+            self.teach_status_lbl.setText("Select a mapped step first.")
+            return False
+        self._refresh_mapped_list()
+        self._refresh_teach_preview()
+        return True
+
+    def move_mapped_step(self, delta: int) -> bool:
+        row = self.mapped_list.currentRow()
+        if row < 0 or not self._mapped_recorder.move(row, delta):
+            return False
+        self._refresh_mapped_list()
+        self.mapped_list.setCurrentRow(row + delta)
+        self._refresh_teach_preview()
+        return True
+
+    def start_mapping(self, action: str = "click_at") -> None:
+        self.teach_status_lbl.setText(
+            "🎯 Maximize the target window, set zoom to 100%, then tap the "
+            "exact spot (Esc cancels).")
+        self._tap_overlay = _TapCaptureOverlay(
+            on_tap=lambda x, y: self.record_mapped_tap(x, y, action=action),
+            on_cancel=lambda: self.teach_status_lbl.setText("Mapping cancelled."))
+        self._tap_overlay.show()
+
+    def record_mapped_tap(self, x: int, y: int, action: str = "click_at",
+                          context: dict | None = None,
+                          confirm_not_maximized: bool = True) -> bool:
+        """Record one tapped point. ``context`` injectable for tests."""
+        if context is None:
+            from .win_platform import mapped_window_context
+            context = mapped_window_context(int(x), int(y))
+        if not context.get("maximized") and confirm_not_maximized:
+            answer = QMessageBox.question(
+                self, "Window not maximized",
+                "This window is not fully maximized. Mapped skills replay "
+                "most exactly when the window is maximized and zoom is "
+                "100%.\n\nYes = maximize it first, then tap again.\n"
+                "No = record this point anyway.\nCancel = stop mapping.",
+                QMessageBox.StandardButton.Yes
+                | QMessageBox.StandardButton.No
+                | QMessageBox.StandardButton.Cancel)
+            if answer == QMessageBox.StandardButton.Cancel:
+                self.teach_status_lbl.setText("Mapping cancelled.")
+                return False
+            if answer == QMessageBox.StandardButton.Yes:
+                hwnd = int(context.get("hwnd") or 0)
+                if hwnd:
+                    from .win_platform import focus_window, set_window_state
+                    set_window_state(hwnd, "maximize")
+                    focus_window(hwnd)
+                self.teach_status_lbl.setText(
+                    "Window maximized — set zoom to 100%, then tap the spot again.")
+                self.start_mapping(action)
+                return False
+        label = self.mapped_label_edit.text().strip() or "mapped point"
+        step = self._mapped_recorder.tap(
+            int(x), int(y), tuple(context["rect"]), label=label,
+            app=str(context.get("app", "")),
+            window_title=str(context.get("title", "")),
+            screen_size=tuple(context.get("screen_size") or (0, 0)),
+            dpi_scale=float(context.get("dpi_scale", 1.0)),
+            maximized=bool(context.get("maximized")),
+            zoom_percent=int(context.get("zoom_percent", 100) or 100))
+        if action == "scroll_at":
+            step.action = "scroll_at"
+            step.value = "-5"
+            step.intent = f"scroll at {label} at {int(x)},{int(y)}"
+        self.mapped_label_edit.clear()
+        self._refresh_mapped_list()
+        self._refresh_teach_preview()
+        mp = step.mapped
+        self.teach_status_lbl.setText(
+            f"🎯 Mapped “{label}” @ {mp.x},{mp.y} "
+            f"({mp.rel_x:.1%}, {mp.rel_y:.1%} of "
+            f"{mp.app or mp.window_title or 'window'}"
+            f"{', maximized' if mp.maximized else ', NOT maximized'}"
+            f", zoom {mp.zoom_percent}%). Add typing/keys or tap the next spot.")
+        return True
 
     def save_teach_skill(self) -> bool:
         workflow = self._teach_workflow_from_form()
@@ -1304,7 +1571,14 @@ class SettingsDialog(QDialog):
             lines.append(
                 f"{self._format_step(i, resolved.step)}  [{resolved.status}]"
             )
-            if resolved.status != "resolved":
+            if resolved.point is not None:
+                lines.append(
+                    f"    ↳ 👻 ghost marker at {resolved.point[0]},"
+                    f"{resolved.point[1]} (preview only, nothing clicked)"
+                    + ("; will maximize window first"
+                       if resolved.needs_maximize else "")
+                    + (f"; ⚠ {resolved.warning}" if resolved.warning else ""))
+            elif resolved.status != "resolved":
                 lines.append(
                     "    ↳ will look for this on screen when you press Run"
                 )
@@ -1327,7 +1601,10 @@ class SettingsDialog(QDialog):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return False
-        self._on_run_skill(list(workflow.intents))
+        if any(step.is_mapped for step in workflow.steps):
+            self._on_run_skill(workflow)  # type: ignore[arg-type]
+        else:
+            self._on_run_skill(list(workflow.intents))
         self.accept()
         return True
 

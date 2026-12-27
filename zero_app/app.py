@@ -2784,15 +2784,137 @@ class ZeroController:
         self.overlay.handle_overlay_event({"kind": "reticle", "x": cx, "y": cy, "label": label, "color": "#38BDF8", "ttl_ms": 5000})
         self.overlay.handle_overlay_event({"kind": "move_companion", "x": cx, "y": cy, "label": "", "ghost": False})
 
-    def _run_taught_skill(self, commands: list[str]) -> None:
-        """Run a taught skill: each step goes through submit_task, i.e. the
-        normal routing + policy/confirmation path — never a bypass."""
+    def _run_taught_skill(self, commands) -> None:
+        """Run a taught skill.
+
+        Semantic skills: each step goes through submit_task (normal routing
+        + policy/confirmation). Mapped skills (TeachWorkflow with tapped
+        points): MappedReplayExecutor maximizes the recorded window, resets
+        browser zoom to 100% (Ctrl+0), and clicks exact mapped points via
+        DriveInput, gated by policy + per-app permissions.
+        """
+        from .teach_mode import TeachWorkflow
+
+        if isinstance(commands, TeachWorkflow):
+            workflow = commands
+            if not workflow.steps:
+                return
+            self._run_mapped_skill(workflow)
+            return
         steps = [c.strip() for c in commands if c and c.strip()]
         if not steps:
             return
         self.popover.add_step(f"🎓 Running taught skill ({len(steps)} steps)", "#34C77B")
         for command in steps:
             self.submit_task(command)
+
+    def _run_mapped_skill(self, workflow) -> None:
+        import threading
+
+        from .config import CONFIG_DIR
+        from .control import AppPermission, AppPermissionStore
+        from .mapped_replay import MappedReplayExecutor
+        from .policy import ActionRequest
+        from .win_platform import (
+            find_target_windows,
+            focus_window,
+            is_window_maximized,
+            set_window_state,
+        )
+
+        engine = self._policy_engine()
+
+        def policy_check(step) -> str:
+            verb = {"click_at": "click", "scroll_at": "scroll"}.get(
+                step.action, step.action)
+            decision = engine.decide(ActionRequest(
+                source="routine", verb=verb,
+                target=step.element_text or step.intent,
+                text=step.value, app=step.app))
+            return decision.outcome.value
+
+        # Pre-flight in the UI thread: policy deny aborts; confirm-required
+        # steps (send/delete/pay...) get one explicit approval listing them.
+        confirm_steps = []
+        for step in workflow.steps:
+            if not step.is_mapped:
+                continue
+            outcome = policy_check(step)
+            if outcome == "deny":
+                self.popover.add_step(
+                    f"⛔ Mapped skill blocked by policy: {step.intent}", "#F05665")
+                return
+            if outcome == "confirm":
+                confirm_steps.append(step.intent)
+        preapproved = False
+        if confirm_steps:
+            answer = QMessageBox.question(
+                self.popover, "Confirm sensitive mapped steps",
+                "This mapped skill includes sensitive steps:\n\n"
+                + "\n".join(f"• {t}" for t in confirm_steps)
+                + "\n\nRun it? Window will be maximized and browser "
+                  "zoom reset to 100% before mapped clicks.")
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            preapproved = True
+
+        # Per-app permission gate (deny / just-show-me stop mapped clicks).
+        perm_store = AppPermissionStore(CONFIG_DIR / "app_permissions.json")
+        for step in workflow.steps:
+            if step.mapped is not None and step.mapped.app:
+                perm = perm_store.get(step.mapped.app)
+                if perm in (AppPermission.DENY, AppPermission.JUST_SHOW):
+                    self.popover.add_step(
+                        f"⛔ Per-app permission for {step.mapped.app} is "
+                        f"'{perm.value}' — mapped skill not run.", "#F05665")
+                    return
+
+        def window_provider(app, title):
+            wins = find_target_windows(app) if app else []
+            if not wins and title:
+                wins = find_target_windows(title)
+            if not wins:
+                return None
+            w = wins[0]
+            return {"hwnd": w.hwnd, "rect": w.rect, "title": w.title,
+                    "app": w.exe, "maximized": is_window_maximized(w.hwnd)}
+
+        def ensure_maximized(window):
+            hwnd = int(window.get("hwnd") or 0)
+            if not hwnd:
+                return None
+            set_window_state(hwnd, "maximize")
+            focus_window(hwnd)
+            import time as _time
+            _time.sleep(0.35)
+            fresh = window_provider(str(window.get("app", "")),
+                                    str(window.get("title", "")))
+            if fresh is None or not fresh.get("maximized"):
+                return None
+            return fresh
+
+        executor = MappedReplayExecutor(
+            drive=self.drive,
+            window_provider=window_provider,
+            ensure_maximized=ensure_maximized,
+            policy_check=policy_check,
+            run_semantic=self.submit_task,
+            preapproved=preapproved,
+        )
+        self.popover.add_step(
+            f"🎯 Running mapped skill “{workflow.name}” "
+            f"({len(workflow.steps)} steps, maximize + zoom 100%)", "#34C77B")
+
+        def _work():
+            result = executor.run(workflow)
+            color = "#34C77B" if result.ok else "#F05665"
+            self.popover.add_step(
+                f"{'✅' if result.ok else '⛔'} {result.message}", color)
+            for warning in result.warnings:
+                self.popover.add_step(f"⚠ {warning}", "#F5A623")
+
+        threading.Thread(target=_work, daemon=True,
+                         name="zero-mapped-skill").start()
 
     def open_settings(self, tab_index: int = 0) -> None:
         try:

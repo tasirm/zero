@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased — Mapped skills (tap exact points, maximized + zoom 100%)
+
+### Added
+- **Mapped skills in Teach Mode**: name a spot, press **🎯 Tap Point** and
+  tap the exact place on screen (transparent overlay, Esc cancels); Zero
+  saves absolute coordinates plus normalized position, window rect/title,
+  app, screen size, DPI scale, maximized flag and `zoom_percent=100`.
+  Add Type/Key/Wait steps between taps; delete/reorder mapped steps;
+  mixed semantic+mapped skills; old `.zero-skill` files still import.
+- **Maximized + 100% zoom contract**: recording warns when the window is
+  not fully maximized (maximize-first / record-anyway / cancel) and
+  reminds you to set zoom 100%. Replay finds the recorded app, focuses
+  and maximizes it, resets browser zoom with Ctrl+0, then clicks mapped
+  points (normalized scaling across resolution/DPI/monitor changes).
+  If the window is missing, cannot be maximized, or zoom is known wrong
+  and cannot be reset, replay stops instead of clicking blindly.
+  Sensitive mapped steps (send/delete/pay…) still confirm via policy;
+  per-app deny/just-show-me permissions block mapped runs.
+- Preview Replay shows ghost markers for mapped points without clicking.
+
 ## Unreleased — Teach Mode count, import autosave, left-side Settings
 
 ### Changed

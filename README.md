@@ -40,8 +40,8 @@ Crafted by **Tasir** ([@tasirm](https://github.com/tasirm)) · Live site: **[htt
 - Teach a workflow once as **semantic steps** (app + role + element + intent, not just coordinates), replay it with ambiguity detection, and share it as a `.zero-skill` package with SHA-256 integrity and optional HMAC signing.
 - **Find it in the app:** right-click the Zero tray icon → **Teach Mode…**, or Settings → **Teach Mode** tab, or say/type *"teach mode kholo"*.
 - Teach with one command per line (English/Hinglish), preview what Zero understood, Preview Replay, then Run through the normal policy/confirmation path.
-- **Mapped skills (tap exact points):** maximize the target window and set **zoom to 100%**, name the spot (e.g. "Send button"), press **🎯 Tap Point** and tap the exact place on screen — Zero saves the exact coordinates plus their relative position in the window. Add **Type / Key / Wait** steps between taps, reorder or delete steps, then Save. On replay Zero brings the recorded app forward, **maximizes it, resets browser zoom to 100% (Ctrl+0)**, and clicks the mapped points (normalized scaling if resolution/DPI changed; it stops instead of clicking blindly if the window can't be found/maximized). Exact-coordinate caveat: mapped points assume the same maximized layout at 100% zoom — if the app's UI moves, re-map that step. Semantic and mapped steps can mix in one skill. **🎯 Multi-point** taps many spots in one session (numbered markers; Enter/Done/Esc finishes and keeps the points). Settings hides itself while you tap and returns after; Zero's main window minimises while Settings is open, and Settings resizes from any edge or corner.
-- **Import many skills at once:** multi-select `.zero-skill` files, import a whole `.zip` skill pack, or drag-and-drop onto the tab. Duplicates are skipped and reported — never silently overwritten; one bad file never blocks the rest.
+- **Mapped skills (tap exact points):** maximize the target window and set **zoom to 100%**, name the spot (e.g. "Send button"), press **🎯 Tap Point** and tap the exact place on screen — Zero saves the exact coordinates plus their relative position in the window. Add **Type / Key / Wait** steps between taps, reorder or delete steps, then Save. On replay Zero brings the recorded app forward, **maximizes it, resets browser zoom to 100% (Ctrl+0)**, and clicks the mapped points (normalized scaling if resolution/DPI changed; it stops instead of clicking blindly if the window can't be found/maximized). Exact-coordinate caveat: mapped points assume the same maximized layout at 100% zoom — if the app's UI moves, re-map that step. Semantic and mapped steps can mix in one skill. **🎯 Multi-point** taps many spots in one session (numbered markers; Enter/Done/Esc finishes and keeps the points). Settings hides itself while you tap and returns after; Zero's main window minimises while Settings is open. Settings itself opens on the **left side at 840×720** (never full-height), **resizes from any edge or corner**, and **remembers your chosen size/position**.
+- **Import many skills at once:** multi-select `.zero-skill` files, import a whole `.zip` skill pack, or drag-and-drop onto the tab. Duplicates are skipped and reported — never silently overwritten; one bad file never blocks the rest. Imported skills **save automatically** (they're there next launch), and the list header always shows **"Your taught skills (N total)"**. Preview Replay shows **ghost markers** for mapped points without clicking anything.
 
 ### Live desktop feed
 - Tray → **Live Feed**, the popover **Live** button, or say *"live on"*. **Off by default**, explicit opt-in, red LIVE badge while running.
@@ -71,7 +71,7 @@ Crafted by **Tasir** ([@tasirm](https://github.com/tasirm)) · Live site: **[htt
 - **Phone remote, routines, macros, clipboard history, workspaces** — control Zero from your phone, schedule routines, one-click macro pills.
 
 ### Distribution
-- Fixed EXE release workflow (builds `run.pyw`, versioned asset + SHA256 checksum), Inno Setup per-user installer, Winget templates, opt-in update checks, first-run wizard, opt-in redacted crash diagnostics. See `packaging/README.md` — code signing needs the maintainer's certificate.
+- Fixed EXE release workflow (builds `run.pyw`, versioned asset + SHA256 checksum), Inno Setup per-user installer, Winget templates, opt-in update checks, first-run wizard, opt-in redacted crash diagnostics. See `packaging/README.md`. **Honest status:** builds are **unsigned until the maintainer adds a code-signing certificate** (Windows SmartScreen may warn), and a **LICENSE file is still pending the maintainer's choice** — until then, treat the code as source-available for personal evaluation, not yet formally open-source licensed.
 
 ---
 
@@ -91,6 +91,8 @@ Crafted by **Tasir** ([@tasirm](https://github.com/tasirm)) · Live site: **[htt
 | **Grounding v2 accuracy@1** | **`99.0%`** | 300 synthetic scenes, 0% wrong-click, 100% ambiguity detection |
 | **Grounding v2 lookup (1,500 elements)** | **`1.42 ms` p50** | Indexed, 41× faster than linear scan |
 | **Live feed frame reduction** | **`80–99%`** | Change-gated keyframes vs naive fps, ~1 ms/frame decision |
+
+**In short:** everyday actions (open/close/minimize/new tab/URL) are **zero-API local actions** — milliseconds, no model call, no quota. When vision is needed, Grounding v2 finds the target in **~1.4 ms** at **99.0% accuracy@1 with a 0% wrong-click rate** in synthetic benchmarks, and the live feed sends **80–99% fewer frames** than naive streaming. The test suite currently runs **479 passing tests** on Linux (pure-logic/UI-offscreen; 8 pre-existing Windows/environment-specific failures there — Windows CI is the source of truth).
 
 ---
 

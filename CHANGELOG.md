@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased — README + website refresh
+
+### Changed
+- README now documents Teach Mode total count + import autosave, ghost
+  preview markers, Settings left-side 840×720 default with remembered
+  size, a plain-English speed summary (zero-API local actions, 41×
+  grounding, 80–99% live-feed frame reduction, 479 Linux tests), and
+  honest unsigned-build / pending-LICENSE status. The askzero.vercel.app
+  site was rebuilt with the same current features and benchmarks.
+
 ## Unreleased — Settings window resize fix + smaller default
 
 ### Fixed

@@ -268,7 +268,7 @@ def test_journal_max_entries():
 @pytest.mark.parametrize("spec,local", [
     ("fake:demo", True), ("ollama:qwen3-vl", True), ("lmstudio:local", True),
     ("vllm:model", True), ("local:model", True),
-    ("gemini:gemini-2.5-flash", False), ("openrouter:openrouter/free", False),
+    ("gemini:gemini-2.5-flash", False), ("groq:meta-llama/llama-4-scout-17b-16e-instruct", False),
     ("nvidia:nemotron", False), ("openai:gpt-5", False),
     ("anthropic:claude", False), ("some-new-cloud:model", False),
     ("custom", False),
@@ -295,7 +295,7 @@ def test_privacy_center_local_only_gate():
     assert centre.is_cloud_provider_allowed("ollama:qwen")
     assert not centre.is_cloud_provider_allowed("gemini:flash")
     with pytest.raises(PrivacyError):
-        centre.assert_provider_allowed("openrouter:free")
+        centre.assert_provider_allowed("groq:llama")
     open_centre = PrivacyCenter(local_only=False)
     assert open_centre.is_cloud_provider_allowed("gemini:flash")
 

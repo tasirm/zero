@@ -735,7 +735,7 @@ class SettingsDialog(QDialog):
         btitle = QLabel("💡 Best $0 setup for your PC (i5-5300U · 8 GB RAM)")
         btitle.setStyleSheet("font-weight: 700; color: #34C77B;")
         bbody = QLabel(
-            "Use Gemini 3.5 Flash-Lite (free AI Studio key) as primary + Gemini 3.1 Flash-Lite or OpenRouter Free as backup, "
+            "Use Gemini 3.1 Flash-Lite (free AI Studio key) as primary + Groq Llama 4 Scout (free, console.groq.com) as backup, "
             "with Strictly Free Mode ON and Decider set to Local. Heavy local Ollama models are too slow on 8 GB RAM."
         )
         bbody.setWordWrap(True)
@@ -834,7 +834,7 @@ class SettingsDialog(QDialog):
         layout.addStretch()
         return w
 
-    # ---------------- Tab 1: Multi-Key Pools (Gemini, OpenRouter, NVIDIA Nemotron) ----------------
+    # ---------------- Tab 1: Multi-Key Pools (Gemini, Groq, NVIDIA Nemotron) ----------------
     def _build_keys_tab(self) -> QWidget:
         from PySide6.QtWidgets import QScrollArea
 
@@ -869,7 +869,7 @@ class SettingsDialog(QDialog):
 
         pool_specs = [
             ("gemini", "Google Gemini Pool (aistudio.google.com/apikey)"),
-            ("openrouter", "OpenRouter Pool (openrouter.ai/keys)"),
+            ("groq", "Groq Pool (console.groq.com/keys)"),
             ("nvidia", "NVIDIA Nemotron / NIM Pool (build.nvidia.com)"),
         ]
         for vendor, title_text in pool_specs:
@@ -969,7 +969,7 @@ class SettingsDialog(QDialog):
         form.addRow("", self.always_chk)
 
         self.wake_edit = QLineEdit(self.cfg.wake_word)
-        self.wake_edit.setPlaceholderText("Optional (e.g. 'zero' or 'hey zero'). Blank = act on every spoken command")
+        self.wake_edit.setPlaceholderText("Recommended with always-listening (e.g. 'hey zero') — blank acts on background speech too")
         form.addRow("Wake word:", self.wake_edit)
 
         self.stt_combo = QComboBox()
@@ -2342,7 +2342,7 @@ class SettingsDialog(QDialog):
             "• Hinglish & Indian English voice understanding\n"
             "• Precision glowing Skydive-style cursor, Mini-Dock & Guide arrows\n"
             "• Always-listening hands-free voice, routines, workspaces & remote\n"
-            "• 100% standalone native multi-provider engine (Gemini · NVIDIA · OpenRouter · Ollama)"
+            "• 100% standalone native multi-provider engine (Gemini · Groq · NVIDIA · Ollama)"
         )
         desc.setWordWrap(True)
         desc.setStyleSheet("color: #969CB0; font-size: 12px;")

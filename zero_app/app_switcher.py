@@ -43,6 +43,17 @@ _APP_EXES: dict[str, tuple[str, ...]] = {
     "vlc": ("vlc.exe",),
     "settings": ("systemsettings.exe",),
     "whatsapp": ("whatsapp.exe",),
+    "itunes": ("itunes.exe",),
+    "apple music": ("applemusic.exe", "itunes.exe"),
+    "telegram": ("telegram.exe",),
+    "discord": ("discord.exe",),
+    "zoom": ("zoom.exe",),
+    "teams": ("ms-teams.exe", "teams.exe"),
+    "outlook": ("outlook.exe",),
+    "onenote": ("onenote.exe",),
+    "obs": ("obs64.exe", "obs.exe"),
+    "premiere": ("adobe premiere pro.exe",),
+    "photoshop": ("photoshop.exe",),
 }
 _HOST_TITLE_RES: dict[str, re.Pattern[str]] = {
     "calculator": re.compile(r"^(?:calculator|कैलकुलेटर)$", re.I),
@@ -108,7 +119,7 @@ def find_existing_app_window(windows: list[WindowInfo], query: str) -> Optional[
 def verify_app_opened(
     query: str,
     before_hwnd: int = 0,
-    timeout_s: float = 2.0,
+    timeout_s: float = 6.0,
     poll_s: float = 0.08,
     front_fn: Callable[[], Optional[WindowInfo]] = frontmost_window,
 ) -> Optional[bool]:
@@ -116,7 +127,13 @@ def verify_app_opened(
     q = (query or "").strip().lower()
     want_exes = _APP_EXES.get(q)
     if not want_exes:
-        return None
+        # Generic exe-stem fallback: "itunes" -> itunes.exe, "my app" ->
+        # myapp.exe / "my app.exe". Cold-starting apps (iTunes!) must not
+        # report ok before any window/process appears.
+        stem = re.sub(r"[^a-z0-9 ]", "", q).strip()
+        if len(stem) < 3:
+            return None
+        want_exes = tuple({f"{stem}.exe", f"{stem.replace(' ', '')}.exe"})
     deadline = time.monotonic() + timeout_s
     saw_other = False
     while time.monotonic() < deadline:
@@ -151,7 +168,12 @@ def switch_or_launch_app(
     if not ok:
         return False, info, "error"
     if verify_launch:
-        ver = verify_app_opened(query, before_hwnd=before_hwnd, timeout_s=0.75, poll_s=0.06)
+        # Poll up to 6s: cold starts (iTunes, Office) take seconds; only
+        # claim success once the expected window is actually foreground.
+        ver = verify_app_opened(query, before_hwnd=before_hwnd, timeout_s=6.0, poll_s=0.08)
+        if ver is True:
+            return True, f"{info} (verified open)", "launched"
         if ver is False:
-            return True, f"{info} (opened — check foreground)", "launched"
+            return True, f"{info} (launched — another app is in foreground, check taskbar)", "launched"
+        return True, f"{info} (launched — not verified yet, may still be starting)", "launched"
     return True, info, "launched"

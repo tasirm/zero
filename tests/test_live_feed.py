@@ -209,10 +209,10 @@ def test_capability_and_mode_resolution():
     ).supports_realtime_video
     shot = capability_for("gemini:gemini-2.5-flash")
     assert not shot.supports_realtime_video and shot.supports_keyframes
-    assert not capability_for("openrouter:openrouter/free").supports_realtime_video
+    assert not capability_for("groq:meta-llama/llama-4-scout-17b-16e-instruct").supports_realtime_video
     assert capability_for("ollama:llava").transport == "local-screenshot"
 
-    effective, reason = resolve_mode("realtime", "openrouter:some-model")
+    effective, reason = resolve_mode("realtime", "groq:some-model")
     assert effective == "keyframe" and "falling back" in reason
     assert resolve_mode("realtime", "gemini:x-live").effective == "realtime"
     assert resolve_mode("realtime", "gemini:x-live").fallback_reason == ""
@@ -396,7 +396,7 @@ def test_engine_realtime_mode_fps_capped():
     eng.stop()
 
     # Realtime requested on a screenshot provider falls back, visibly.
-    fallback = engine([], config=cfg, provider="openrouter:some-model")
+    fallback = engine([], config=cfg, provider="groq:some-model")
     assert fallback.effective_mode == "keyframe"
     assert "falling back" in fallback.fallback_reason
 

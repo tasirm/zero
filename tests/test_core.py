@@ -21,8 +21,8 @@ def test_strict_free_mode_blocks_paid_models():
     assert ok
 
     assert is_free_model_spec("gemini:gemini-2.5-flash")
-    assert is_free_model_spec("openrouter:openrouter/free")
-    assert is_free_model_spec("openrouter:google/gemma-4-31b-it:free")
+    assert is_free_model_spec("groq:meta-llama/llama-4-scout-17b-16e-instruct")
+    assert not is_free_model_spec("openrouter:openrouter/free")  # removed
     assert is_free_model_spec("fake:demo")
     assert not is_free_model_spec("openai:gpt-6-luna")
     assert not is_free_model_spec("anthropic:claude-sonnet-4-5")
@@ -35,10 +35,10 @@ def test_strict_free_mode_blocks_paid_models():
 def test_config_roundtrip():
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "config.json"
-        cfg = AppConfig(provider="openrouter:openrouter/free", mode="guide", frame_max_width=1024)
+        cfg = AppConfig(provider="groq:meta-llama/llama-4-scout-17b-16e-instruct", mode="guide", frame_max_width=1024)
         cfg.save(p)
         loaded = AppConfig.load(p)
-        assert loaded.provider == "openrouter:openrouter/free"
+        assert loaded.provider == "groq:meta-llama/llama-4-scout-17b-16e-instruct"
         assert loaded.mode == "guide"
         assert loaded.frame_max_width == 1024
 
@@ -55,10 +55,10 @@ def test_quota_guard_fallback_on_429():
         q.record_rate_limit("gemini:gemini-2.5-flash", "429 Resource Exhausted", cooldown_s=60)
         picked, reason = q.pick_available(
             "gemini:gemini-2.5-flash",
-            "openrouter:openrouter/free",
+            "groq:meta-llama/llama-4-scout-17b-16e-instruct",
             has_key_fn=lambda v: True,
         )
-        assert picked == "openrouter:openrouter/free"
+        assert picked == "groq:meta-llama/llama-4-scout-17b-16e-instruct"
         assert "cooled down" in reason
         assert QuotaGuard.is_rate_limit_error("HTTP 429 Too Many Requests")
 

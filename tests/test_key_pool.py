@@ -1,4 +1,4 @@
-"""Offline unit tests for the encrypted multi-key pool (Gemini, OpenRouter, NVIDIA)."""
+"""Offline unit tests for the encrypted multi-key pool (Gemini, Groq, NVIDIA)."""
 
 from __future__ import annotations
 
@@ -33,11 +33,11 @@ def test_pool_failover_round_robin_and_cooldown():
         pool = _MemPool(Path(td) / "pool.json")
         id1, _ = pool.add_key("gemini", "AIzaFakeKeyOne1111", "Personal")
         id2, _ = pool.add_key("gemini", "AIzaFakeKeyTwo2222", "Work")
-        pool.add_key("openrouter", "sk-or-v1-fake3333", "OR1")
+        pool.add_key("groq", "gsk-fake33334444", "GQ1")
         pool.add_key("nvidia", "nvapi-fake44445555", "NV1")
 
         assert pool.count("gemini") == 2
-        assert pool.count("openrouter") == 1
+        assert pool.count("groq") == 1
         assert pool.count("nvidia") == 1
 
         # Round-robin alternates cleanly between id1 and id2

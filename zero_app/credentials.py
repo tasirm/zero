@@ -2,7 +2,7 @@
 
 Supports multiple keys per vendor for:
   - Google Gemini (gemini)
-  - OpenRouter (openrouter)
+  - Groq (groq)
   - NVIDIA Nemotron / NIM (nvidia)
 All secrets stay encrypted in Windows Credential Manager (or DPAPI fallback) — never plaintext.
 """
@@ -221,14 +221,14 @@ def has_key(vendor: str) -> bool:
 
 def key_status_map() -> dict[str, bool]:
     _ensure_migrated()
-    return {v: bool(get_key(v)) for v in ("gemini", "openrouter", "nvidia", "openai", "anthropic", "deepseek")}
+    return {v: bool(get_key(v)) for v in ("gemini", "groq", "nvidia", "openai", "anthropic", "deepseek")}
 
 
 def engine_key_env(strictly_free: bool = True, rotation_mode: str = "failover", provider_spec: str = "") -> dict[str, str]:
     """Build environment dict of active healthy keys for direct provider calls."""
     _ensure_migrated()
     env: dict[str, str] = {}
-    allowed_vendors = ("gemini", "openrouter", "nvidia") if strictly_free else tuple(VENDOR_ENV_MAP.keys())
+    allowed_vendors = ("gemini", "groq", "nvidia") if strictly_free else tuple(VENDOR_ENV_MAP.keys())
     for vendor in allowed_vendors:
         val = get_key(vendor, mode=rotation_mode)
         if not val:
@@ -249,7 +249,7 @@ def scrub_secret(text: str) -> str:
     _ensure_migrated()
     out = text or ""
     secrets_to_hide = key_pool.all_secrets_for_redaction()
-    for v in ("gemini", "openrouter", "nvidia", "openai", "anthropic", "deepseek"):
+    for v in ("gemini", "groq", "nvidia", "openai", "anthropic", "deepseek"):
         val = _get_raw_secret(v)
         if val and len(val) >= 8:
             secrets_to_hide.append(val)

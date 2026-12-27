@@ -3,7 +3,7 @@
 Supports:
 - Google Gemini (generateContent + native desktop tool-calling)
 - NVIDIA Nemotron / NIM (OpenAI-compatible /chat/completions)
-- OpenRouter (OpenAI-compatible /chat/completions)
+- Groq (OpenAI-compatible /chat/completions, free tier, vision)
 - OpenAI / DeepSeek (OpenAI-compatible /chat/completions)
 - Ollama Local (/api/chat)
 - LM Studio Local (http://127.0.0.1:1234/v1/chat/completions)
@@ -16,11 +16,12 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 from typing import Any, Callable, Optional
 
 import httpx
 
-from .config import AppConfig, NVIDIA_NIM_BASE_URL, split_provider
+from .config import GROQ_BASE_URL, AppConfig, NVIDIA_NIM_BASE_URL, split_provider
 from .credentials import get_keys, key_pool, scrub_secret
 
 # Native structured desktop tool declaration (jiwa-style single-turn batching + target snapping + effect safety)
@@ -92,8 +93,8 @@ def extract_openai_text(payload: dict[str, Any]) -> str:
 def _resolve_openai_base(vendor: str, cfg: AppConfig) -> Optional[str]:
     if vendor == "nvidia":
         return NVIDIA_NIM_BASE_URL
-    if vendor == "openrouter":
-        return "https://openrouter.ai/api/v1"
+    if vendor == "groq":
+        return GROQ_BASE_URL
     if vendor == "openai":
         return "https://api.openai.com/v1"
     if vendor == "deepseek":
@@ -199,7 +200,14 @@ def call_vision_provider(
             parts.append({"inline_data": {"mime_type": "image/jpeg", "data": img_b64}})
         last_err, last_status = "", 0
         think_cfg = _gemini_thinking_config(model_name)
+        # timeout_s is a TOTAL budget across all keys, not per key — else
+        # 3 keys x 6.5s blows past the engine hedge window and a healthy
+        # key #2/#3 never gets reached before fallback fires.
+        _deadline = time.monotonic() + timeout_s if timeout_s else None
         for key_id, _, secret in keys:
+            if _deadline is not None and time.monotonic() >= _deadline:
+                last_err = last_err or "Gemini budget exhausted across keys"
+                break
             if is_cancelled():
                 return "", "cancelled", 0
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
@@ -224,7 +232,8 @@ def call_vision_provider(
             else:
                 body["generationConfig"]["responseMimeType"] = "application/json"
             try:
-                r = client.post(url, params={"key": secret}, json=body, timeout=timeout_s or 25.0)
+                _t = max(1.0, _deadline - time.monotonic()) if _deadline else 25.0
+                r = client.post(url, params={"key": secret}, json=body, timeout=_t)
                 last_status = r.status_code
                 if r.status_code == 200:
                     if key_id != "env":
@@ -272,15 +281,16 @@ def call_vision_provider(
             content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}})
         url = f"{base}/chat/completions"
         last_err, last_status = "", 0
+        _deadline = time.monotonic() + timeout_s if timeout_s else None
         for key_id, _, secret in keys:
             if is_cancelled():
                 return "", "cancelled", 0
+            if _deadline is not None and time.monotonic() >= _deadline:
+                last_err = last_err or f"{vendor} budget exhausted across keys"
+                break
             headers = {"Content-Type": "application/json"}
             if secret and secret != "not-needed":
                 headers["Authorization"] = f"Bearer {secret}"
-            if vendor == "openrouter":
-                headers["HTTP-Referer"] = "https://askzero.vercel.app"
-                headers["X-Title"] = "Zero Desktop AI"
             body: dict[str, Any] = {
                 "model": model or "local-model",
                 "temperature": 0.1,
@@ -301,7 +311,8 @@ def call_vision_provider(
                 }]
                 body["tool_choice"] = {"type": "function", "function": {"name": "desktop"}}
             try:
-                req_timeout = timeout_s if timeout_s is not None else (45.0 if is_local else 28.0)
+                req_timeout = (max(1.0, _deadline - time.monotonic()) if _deadline
+                               else (45.0 if is_local else 28.0))
                 r = client.post(url, headers=headers, json=body, timeout=req_timeout)
                 last_status = r.status_code
                 if r.status_code == 200:

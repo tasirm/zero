@@ -89,34 +89,24 @@ MODEL_PRESETS: list[dict[str, Any]] = [
         "notes": "Fast high-quality text reasoning via NVIDIA NIM.",
     },
     {
-        "id": "openrouter:openrouter/free",
-        "label": "OpenRouter Auto Free Vision (openrouter/free)",
-        "vendor": "openrouter",
-        "env_var": "OPENROUTER_API_KEY",
+        "id": "groq:meta-llama/llama-4-scout-17b-16e-instruct",
+        "label": "Groq Llama 4 Scout 17B Vision (Free Tier · Very Fast)",
+        "vendor": "groq",
+        "env_var": "GROQ_API_KEY",
         "free": True,
-        "rpm": 20,
-        "rpd": 50,
-        "notes": "Auto-routes to an available free vision model. May log prompts.",
+        "rpm": 30,
+        "rpd": 1000,
+        "notes": "Free Groq key (console.groq.com, no card). OpenAI-compatible vision; replaces OpenRouter.",
     },
     {
-        "id": "openrouter:google/gemma-4-31b-it:free",
-        "label": "Gemma 4 31B VL via OpenRouter (Free)",
-        "vendor": "openrouter",
-        "env_var": "OPENROUTER_API_KEY",
+        "id": "groq:llama-3.3-70b-versatile",
+        "label": "Groq Llama 3.3 70B Text (Free Tier · Fast)",
+        "vendor": "groq",
+        "env_var": "GROQ_API_KEY",
         "free": True,
-        "rpm": 20,
-        "rpd": 50,
-        "notes": "Strong open vision model on OpenRouter free tier.",
-    },
-    {
-        "id": "openrouter:nvidia/nemotron-3.5-super-vl:free",
-        "label": "Nemotron 3.5 Super VL via OpenRouter (Free)",
-        "vendor": "openrouter",
-        "env_var": "OPENROUTER_API_KEY",
-        "free": True,
-        "rpm": 20,
-        "rpd": 50,
-        "notes": "Large-context open vision model on OpenRouter free tier.",
+        "rpm": 30,
+        "rpd": 1000,
+        "notes": "Text-only fast reasoning/chat via Groq free tier.",
     },
     {
         "id": "fake:demo",
@@ -159,16 +149,6 @@ MODEL_PRESETS: list[dict[str, Any]] = [
         "notes": "Set Custom LLM Base URL in Settings → Models & $0.",
     },
     {
-        "id": "openrouter:anthropic/claude-haiku-5.5",
-        "label": "Claude Haiku 5.5 via OpenRouter (Paid)",
-        "vendor": "openrouter",
-        "env_var": "OPENROUTER_API_KEY",
-        "free": False,
-        "rpm": 60,
-        "rpd": 10000,
-        "notes": "Paid model — blocked when Strictly Free Mode is ON.",
-    },
-    {
         "id": "openai:gpt-6-luna",
         "label": "OpenAI GPT-6 Luna (Paid)",
         "vendor": "openai",
@@ -192,7 +172,7 @@ MODEL_PRESETS: list[dict[str, Any]] = [
 
 VENDOR_ENV_MAP: dict[str, str] = {
     "gemini": "GEMINI_API_KEY",
-    "openrouter": "OPENROUTER_API_KEY",
+    "groq": "GROQ_API_KEY",
     "nvidia": "NVIDIA_API_KEY",
     "openai": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
@@ -205,7 +185,7 @@ VENDOR_ENV_MAP: dict[str, str] = {
 
 VENDOR_DISPLAY_NAMES: dict[str, str] = {
     "gemini": "Google Gemini",
-    "openrouter": "OpenRouter",
+    "groq": "Groq",
     "nvidia": "NVIDIA Nemotron",
     "openai": "OpenAI",
     "anthropic": "Anthropic",
@@ -217,6 +197,9 @@ VENDOR_DISPLAY_NAMES: dict[str, str] = {
 }
 
 NVIDIA_NIM_BASE_URL = "https://integrate.api.nvidia.com/v1"
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
+GROQ_TEXT_MODEL = "llama-3.3-70b-versatile"
 
 DEFAULT_MACROS: list[dict[str, str]] = [
     {"name": "Scroll Down", "text": "scroll down", "mode": "dry-run", "icon": "↓"},
@@ -233,9 +216,7 @@ def split_provider(spec: str) -> tuple[str, str]:
 
 def is_free_model_spec(spec: str) -> bool:
     vendor, model = split_provider(spec)
-    if vendor in ("fake", "ollama", "lmstudio", "vllm", "local", "nvidia", "custom"):
-        return True
-    if vendor == "openrouter" and (model == "openrouter/free" or model.endswith(":free")):
+    if vendor in ("fake", "ollama", "lmstudio", "vllm", "local", "nvidia", "custom", "groq"):
         return True
     if vendor == "gemini" and ("flash" in model.lower() or "lite" in model.lower() or model.startswith("gemma")):
         return True
@@ -256,7 +237,7 @@ def preset_for(spec: str) -> dict[str, Any] | None:
 class AppConfig:
     # Model & $0 guard
     provider: str = "fake:demo"
-    fallback_provider: str = "openrouter:openrouter/free"
+    fallback_provider: str = "groq:meta-llama/llama-4-scout-17b-16e-instruct"
     custom_llm_base_url: str = ""  # OpenAI-compat URL for LM Studio / vLLM / llama.cpp (e.g. http://127.0.0.1:1234/v1)
     decider: str = "local"
     strictly_free_mode: bool = True
@@ -396,6 +377,13 @@ class AppConfig:
         valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
         filtered = {k: v for k, v in raw.items() if k in valid_fields}
         cfg = cls(**filtered)
+        # Migration: OpenRouter was removed (unreliable free queue). Map any
+        # saved openrouter:* spec to the Groq vision preset; drop nothing else.
+        for _field in ("provider", "fallback_provider", "decider"):
+            _val = getattr(cfg, _field, "") or ""
+            if _val.lower().startswith("openrouter:"):
+                setattr(cfg, _field, "groq:meta-llama/llama-4-scout-17b-16e-instruct"
+                        if _field != "decider" else "local")
         if not cfg.macros:
             cfg.macros = [dict(m) for m in DEFAULT_MACROS]
         return cfg

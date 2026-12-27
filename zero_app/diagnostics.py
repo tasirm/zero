@@ -34,7 +34,7 @@ def run_diagnostics(
     })
     from .credentials import _ensure_migrated, key_pool
     _ensure_migrated()
-    for v, label in (("gemini", "Gemini Key Pool"), ("openrouter", "OpenRouter Key Pool"), ("nvidia", "NVIDIA Nemotron Key Pool")):
+    for v, label in (("gemini", "Gemini Key Pool"), ("groq", "Groq Key Pool"), ("nvidia", "NVIDIA Nemotron Key Pool")):
         total = key_pool.count(v)
         healthy = key_pool.healthy_count(v)
         rows.append({

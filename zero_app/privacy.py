@@ -55,7 +55,7 @@ LOCAL_VENDORS = frozenset({
     "gpt4all", "koboldcpp", "textgen", "localai", "whisper-local",
 })
 CLOUD_VENDORS = frozenset({
-    "gemini", "google", "openrouter", "nvidia", "openai", "anthropic",
+    "gemini", "google", "nvidia", "openai", "anthropic",
     "deepseek", "azure", "bedrock", "aws", "groq", "together", "mistral",
     "cohere", "xai", "perplexity", "fireworks", "huggingface", "hf",
     "replicate", "elevenlabs", "deepgram", "assemblyai",

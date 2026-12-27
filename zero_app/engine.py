@@ -1,7 +1,7 @@
 """Standalone native AI engine for Zero Desktop AI.
 
 Features:
-- Delegates REST vision calls cleanly to zero_app.providers (Gemini, NVIDIA, OpenRouter, Ollama)
+- Delegates REST vision calls cleanly to zero_app.providers (Gemini, Groq, NVIDIA, Ollama)
 - Seamless cross-provider HTTP 429 failover mid-task (key rotation + fallback provider)
 - Content-prioritized Set-of-Mark (#N) + 0..1000 ruler grid + 3x zoom-crop pixel refinement
 - Active popup / context-menu HWND prioritization
@@ -301,12 +301,21 @@ def should_retry_as_double(verb: str, active_exe: str, role: str = "") -> bool:
 def _provider_chain(primary: str, fallback: str, cfg: AppConfig) -> list[str]:
     chain: list[str] = []
     candidates: list[str] = [primary]
-    # Fast secondary Gemini model (prevents single 8.8s flash-lite tail spikes from jumping straight to slow free queues)
-    p_vendor, p_model = split_provider(primary)
-    if p_vendor == "gemini" and (p_model or "").lower() == "gemini-3.1-flash-lite" and cfg.auto_fallback_on_429:
-        candidates.append("gemini:gemini-3-flash-preview")
+    # NOTE: no same-vendor secondary model here. call_vision_provider()
+    # already walks EVERY healthy key of the primary vendor (429 on key #1
+    # -> key #2 -> key #3) before returning, so a second Gemini model only
+    # competed for the same keys and pushed the real fallback (Groq/NVIDIA)
+    # behind a slow hedged race. Cross-vendor fallback comes next, then any
+    # other configured free pool as a final safety net.
     if fallback:
         candidates.append(fallback)
+    if cfg.auto_fallback_on_429:
+        for extra in (
+            "groq:meta-llama/llama-4-scout-17b-16e-instruct",
+            "nvidia:nvidia/llama-3.1-nemotron-nano-vl-8b-v1",
+        ):
+            if extra not in candidates and split_provider(extra)[0] != split_provider(primary)[0]:
+                candidates.append(extra)
     for spec in candidates:
         s = (spec or "").strip()
         if not s or s in chain:
@@ -802,7 +811,7 @@ class ZeroEngine:
                     self.on_event({"type": "say", "data": {"text": f"Rescued fast via {used_w}."}})
                 return plan_w, "", used_w
             last_err = err_box[-1][0] if err_box else "All hedged providers timed out"
-            # Optional 3rd fallback (e.g. OpenRouter free) if both timed out
+            # Optional 3rd fallback (e.g. Groq/NVIDIA) if both timed out
             if len(chain) >= 3 and not self._is_cancelled():
                 raw3, err3, _ = call_vision_provider(
                     self._http, chain[2], _SYSTEM_PROMPT, prompt, annotated_jpeg, cfg,

@@ -105,7 +105,7 @@ def test_quintic_glide_monotonic():
 
 
 def test_hedged_failover_rescues_slow_primary():
-    cfg = AppConfig(provider="gemini:gemini-3.1-flash-lite", fallback_provider="openrouter:openrouter/free", fast_mode=True)
+    cfg = AppConfig(provider="gemini:gemini-3.1-flash-lite", fallback_provider="groq:meta-llama/llama-4-scout-17b-16e-instruct", fast_mode=True)
     eng = ZeroEngine(
         cfg_getter=lambda: cfg,
         capturer=MagicMock(),
@@ -129,7 +129,8 @@ def test_hedged_failover_rescues_slow_primary():
             )
     assert err == ""
     assert plan["say"] == "ok"
-    assert used == "gemini:gemini-3-flash-preview"
+    # Cross-vendor fallback (Groq) rescues; no same-vendor secondary.
+    assert used == "groq:meta-llama/llama-4-scout-17b-16e-instruct"
 
 
 def test_latest_run_regressions_tabs_hinglish_and_identity():

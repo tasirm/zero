@@ -122,20 +122,18 @@ def test_speculative_frame_cache():
     assert eng.consume_speculative_frame(hwnd=123, max_age_s=3.5) is None  # expired
 
 
-def test_provider_chain_adds_flash_preview_secondary():
+def test_provider_chain_primary_then_cross_vendor_fallback():
     cfg = AppConfig(
         provider="gemini:gemini-3.1-flash-lite",
-        fallback_provider="openrouter:openrouter/free",
+        fallback_provider="groq:meta-llama/llama-4-scout-17b-16e-instruct",
         strictly_free_mode=True,
         auto_fallback_on_429=True,
     )
-    with patch("zero_app.engine.has_key", side_effect=lambda v: v in ("gemini", "openrouter")):
+    with patch("zero_app.engine.has_key", side_effect=lambda v: v in ("gemini", "groq")):
         chain = _provider_chain(cfg.provider, cfg.fallback_provider, cfg)
-    assert chain == [
-        "gemini:gemini-3.1-flash-lite",
-        "gemini:gemini-3-flash-preview",
-        "openrouter:openrouter/free",
-    ]
+    # No same-vendor secondary: provider walks all healthy Gemini keys
+    # first, then cross-vendor Groq.
+    assert chain == ["gemini:gemini-3.1-flash-lite", "groq:meta-llama/llama-4-scout-17b-16e-instruct"]
 
 
 def test_universal_uia_click_prefers_fast_csharp_finder():

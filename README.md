@@ -11,7 +11,7 @@
 
 Crafted by **Tasir** ([@tasirm](https://github.com/tasirm)) · Live site: **[https://askzero.vercel.app](https://askzero.vercel.app)**
 
-> *Standalone native Python engine with a warm compiled C# UIAutomationClient daemon — supports Gemini 3.1 Flash-Lite (`~0.8 s` vision), Gemini Live WebSocket, NVIDIA Nemotron, OpenRouter, Ollama, LM Studio, and any custom OpenAI-compatible LLM or ASR API. Bring your own keys or run fully local — no subscription, no usage hours.*
+> *Standalone native Python engine with a warm compiled C# UIAutomationClient daemon — supports Gemini 3.1 Flash-Lite (`~0.8 s` vision), Gemini Live WebSocket, Groq (Llama 4 Scout vision), NVIDIA Nemotron, Ollama, LM Studio, and any custom OpenAI-compatible LLM or ASR API. Bring your own keys or run fully local — no subscription, no usage hours.*
 
 ---
 
@@ -65,7 +65,7 @@ Crafted by **Tasir** ([@tasirm](https://github.com/tasirm)) · Live site: **[htt
 - **Offline desktop RAG** — *"index folder <path>"*, *"search my notes for …"* — SQLite FTS5, ~1.6 ms queries, citation cards, zero cloud uploads.
 
 ### Models & integrations
-- **$0 free-tier multi-key pools** — Gemini, NVIDIA Nemotron, OpenRouter with encrypted keys and automatic 429 failover; or **Ollama / LM Studio / vLLM / any OpenAI-compatible endpoint** for fully local operation.
+- **$0 free-tier multi-key pools** — Gemini, Groq, NVIDIA Nemotron with encrypted keys and automatic 429 failover; or **Ollama / LM Studio / vLLM / any OpenAI-compatible endpoint** for fully local operation.
 - **Hinglish & Indian English voice** — adaptive VAD, streaming partial captions, Gemini Live websocket, local Whisper/WinRT ASR, Edge neural TTS.
 - **MCP server** — connect Claude Code, Cursor or Codex to Zero's desktop tools (`python -m zero_app.zero_mcp`); write tools are policy-gated with read-only/destructive annotations.
 - **MCP client + app skills** — Zero consumes MCP servers (GitHub/Gmail/Calendar/Notion templates, opt-in, no bundled credentials) and routes English/Hinglish requests to app skills, combining APIs with screen control.
@@ -141,7 +141,7 @@ python -m venv .venv
 - No external binaries required — runs natively with optional free API keys (or local Ollama/LM Studio/Whisper endpoints):
   - [Google AI Studio (Gemini 3.1 Flash-Lite)](https://aistudio.google.com/apikey)
   - [NVIDIA Build (Nemotron NIM)](https://build.nvidia.com)
-  - [OpenRouter Free](https://openrouter.ai/keys)
+  - [Groq (free, no card)](https://console.groq.com/keys)
 
 ---
 

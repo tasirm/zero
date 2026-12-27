@@ -65,8 +65,8 @@ class QuotaGuard:
         vendor, _ = split_provider(spec)
         if vendor == "gemini":
             return 10, 250
-        if vendor == "openrouter":
-            return 20, 50
+        if vendor == "groq":
+            return 30, 1000
         return 999, 99999
 
     def record_request(self, spec: str, instant: bool = False) -> None:

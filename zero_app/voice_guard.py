@@ -26,6 +26,39 @@ _OPEN_INCOMPLETE_RE = re.compile(
 _DICTATION_PREFIX_RE = re.compile(r"^(?:type|write|dictate|likho|लिखो)\s", re.I | re.U)
 _REPEAT_LOOP_RE = re.compile(r"^(.{2,48}?)(?: \1){3,}$")
 
+# Legacy STT-prompt example phrases. Gemini used to echo these on silence;
+# a transcript that is (or contains several of) these is an echo, not speech.
+_PROMPT_ECHO_PHRASES = (
+    "edge kholo",
+    "volume kam karo",
+    "notepad mein hello likho",
+    "edge kahan hai",
+    "screenshot le lo",
+)
+_SILENCE_MARKERS = ("[silence]", "[blank_audio]", "[noise]", "(music)", "[inaudible]")
+
+
+class DuplicateCommandGuard:
+    """Debounce identical voice commands repeated within a short window.
+
+    STT echo/background speech can re-fire the same command seconds apart
+    (e.g. 'open Edge' x4). A deliberate repeat after the window still works.
+    """
+
+    def __init__(self, window_s: float = 3.0) -> None:
+        self.window_s = window_s
+        self._last_text = ""
+        self._last_ts = 0.0
+
+    def is_duplicate(self, text: str, now: float) -> bool:
+        norm = re.sub(r"\s+", " ", (text or "").strip().lower()).strip(" .!?")
+        if not norm:
+            return False
+        dup = norm == self._last_text and (now - self._last_ts) < self.window_s
+        if not dup:
+            self._last_text, self._last_ts = norm, now
+        return dup
+
 # Keys that frequently stay latched on Windows laptops/controllers without real user typing
 IGNORED_IDLE_VKS = frozenset({0xB3, *range(0xC3, 0xDB)})
 
@@ -53,6 +86,27 @@ def is_suspicious_transcript(text: str, duration_s: float = 0.0) -> bool:
     if not clean or _DICTATION_PREFIX_RE.search(clean):
         return False
     low = re.sub(r"[.,!?।]+", " ", clean.lower()).strip()
+    low = re.sub(r"\s+", " ", low)
+    if any(marker in clean.lower() for marker in _SILENCE_MARKERS):
+        return True
+    # Prompt-echo guard: exact legacy example, or >=2 examples in one
+    # transcript (a real user does not speak the prompt back verbatim).
+    echo_hits = sum(1 for phrase in _PROMPT_ECHO_PHRASES if phrase in low)
+    if echo_hits >= 2:
+        return True
+    # A single legacy example can be a real command ('Edge kholo' spoken
+    # deliberately) — only reject it when the audio was too short to
+    # plausibly contain it (silence/noise echo).
+    if low in _PROMPT_ECHO_PHRASES and 0.0 < duration_s < 0.45:
+        return True
+    # Repeated-phrase loop with fewer repeats than _REPEAT_LOOP_RE allows,
+    # e.g. 'open edge open edge open edge'.
+    words0 = low.split()
+    for n in (2, 3):
+        if len(words0) >= n * 3 and len(words0) % n == 0:
+            chunks = [" ".join(words0[i:i + n]) for i in range(0, len(words0), n)]
+            if len(set(chunks)) == 1:
+                return True
     words = [w for w in low.split() if w]
     if len(words) >= 4 and _REPEAT_LOOP_RE.match(" ".join(words)):
         return True

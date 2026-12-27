@@ -117,7 +117,7 @@ let rotMode = "failover";
 let activeIdx = 0;
 const used = [12, 0, 0, 0];
 const cooled = [false, false, false, false];
-const names = ["Gemini · Personal", "Gemini · Work", "NVIDIA Nemotron", "OpenRouter Free"];
+const names = ["Gemini · Personal", "Gemini · Work", "NVIDIA Nemotron", "Groq Llama 4 Scout"];
 
 function renderPool() {
   poolItems.forEach((el, i) => {

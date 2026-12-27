@@ -4,7 +4,7 @@
 - App-specific power modes (Browser, VS Code, Explorer)
 - URL & Web Search launcher
 - Screenshot capture to Desktop
-- Clipboard AI rewrite/summarize with multi-model fallback chain (Gemini 3.5 -> 3.1 -> latest -> OpenRouter free)
+- Clipboard AI rewrite/summarize with multi-model fallback chain (Gemini 3.5 -> 3.1 -> latest -> Groq)
 """
 
 from __future__ import annotations
@@ -328,14 +328,14 @@ def ai_text_with_fallback(prompt: str, max_tokens: int = 260, rotation_mode: str
             except Exception:
                 continue
 
-    # 3. OpenRouter multi-key pool
-    for key_id, key_label, or_key in get_keys("openrouter", mode=rotation_mode):
+    # 3. Groq multi-key pool (free, fast)
+    for key_id, key_label, groq_key in get_keys("groq", mode=rotation_mode):
         try:
             r = _AI_CLIENT.post(
-                "https://openrouter.ai/api/v1/chat/completions",
-                headers={"Authorization": f"Bearer {or_key}"},
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {groq_key}"},
                 json={
-                    "model": "openrouter/free",
+                    "model": "llama-3.3-70b-versatile",
                     "messages": [{"role": "user", "content": prompt}],
                     "max_tokens": max_tokens,
                 },
@@ -343,24 +343,24 @@ def ai_text_with_fallback(prompt: str, max_tokens: int = 260, rotation_mode: str
             )
             if r.status_code == 200:
                 if key_id != "env":
-                    key_pool.record_success("openrouter", key_id)
+                    key_pool.record_success("groq", key_id)
                 choices = r.json().get("choices") or []
                 if choices:
                     txt = str((choices[0].get("message") or {}).get("content", "")).strip()
                     if txt:
-                        return txt, f"openrouter/free ({key_label})"
+                        return txt, f"groq ({key_label})"
             if r.status_code == 429 and key_id != "env":
-                key_pool.record_rate_limit("openrouter", key_id, cooldown_s=90)
+                key_pool.record_rate_limit("groq", key_id, cooldown_s=90)
             elif r.status_code in (401, 403) and key_id != "env":
-                key_pool.record_invalid("openrouter", key_id)
+                key_pool.record_invalid("groq", key_id)
         except Exception:
             continue
 
-    return "", "No free AI key answered (check Gemini / NVIDIA / OpenRouter pools)."
+    return "", "No free AI key answered (check Gemini / Groq / NVIDIA pools)."
 
 
 def ai_vision_with_fallback(prompt: str, max_tokens: int = 400, rotation_mode: str = "failover") -> tuple[str, str]:
-    """Capture current screen (blacking out password managers) and rotate Gemini -> NVIDIA VL -> OpenRouter."""
+    """Capture current screen (blacking out password managers) and rotate Gemini -> NVIDIA VL -> Groq."""
     import base64
     from io import BytesIO
     import mss
@@ -461,14 +461,14 @@ def ai_vision_with_fallback(prompt: str, max_tokens: int = 400, rotation_mode: s
             except Exception:
                 continue
 
-    # 3. OpenRouter multi-key pool
-    for key_id, key_label, or_key in get_keys("openrouter", mode=rotation_mode):
+    # 3. Groq multi-key pool (free, fast)
+    for key_id, key_label, groq_key in get_keys("groq", mode=rotation_mode):
         try:
             r = _AI_CLIENT.post(
-                "https://openrouter.ai/api/v1/chat/completions",
-                headers={"Authorization": f"Bearer {or_key}"},
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {groq_key}"},
                 json={
-                    "model": "openrouter/free",
+                    "model": "meta-llama/llama-4-scout-17b-16e-instruct",
                     "messages": [{
                         "role": "user",
                         "content": [
@@ -482,19 +482,19 @@ def ai_vision_with_fallback(prompt: str, max_tokens: int = 400, rotation_mode: s
             )
             if r.status_code == 200:
                 if key_id != "env":
-                    key_pool.record_success("openrouter", key_id)
+                    key_pool.record_success("groq", key_id)
                 choices = r.json().get("choices") or []
                 if choices:
                     txt = str((choices[0].get("message") or {}).get("content", "")).strip()
                     if txt:
-                        return txt, f"openrouter/free ({key_label})"
+                        return txt, f"groq ({key_label})"
             if r.status_code == 429 and key_id != "env":
-                key_pool.record_rate_limit("openrouter", key_id, cooldown_s=90)
+                key_pool.record_rate_limit("groq", key_id, cooldown_s=90)
             elif r.status_code in (401, 403) and key_id != "env":
-                key_pool.record_invalid("openrouter", key_id)
+                key_pool.record_invalid("groq", key_id)
         except Exception:
             continue
-    return "", "No free vision key answered (check Gemini / NVIDIA / OpenRouter pools)."
+    return "", "No free vision key answered (check Gemini / Groq / NVIDIA pools)."
 
 
 def try_smart_local_action(

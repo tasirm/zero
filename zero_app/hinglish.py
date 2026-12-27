@@ -96,12 +96,17 @@ def stt_prompt_for_language(language: str, hinglish_mode: bool = True) -> str:
     """Build a strict, anti-hallucination Gemini STT prompt supporting Hinglish/Indian English."""
     low = (language or "en-US").strip().lower()
     if low in ("hinglish", "hi-en", "en-in", "en_in") or (hinglish_mode and low.startswith("en")):
+        # NOTE: never put concrete example commands in this prompt — on
+        # silence/noise Gemini echoes them back as if spoken (the
+        # 'Edge kholo' hallucination loop). Generic guidance only.
         return (
             "Strict Indian English and Hinglish (Hindi + English) STT. "
-            "Write spoken Hindi words naturally in Roman/Latin script (e.g., 'Edge kholo', "
-            "'volume kam karo', 'notepad mein hello likho', 'Edge kahan hai', 'screenshot le lo'). "
-            "Return ONLY the exact spoken words — never translate or add commentary. "
-            "For noise, silence, clicks, coughing, or unclear audio return ONLY: [SILENCE]"
+            "Write spoken Hindi words naturally in Roman/Latin script. "
+            "Return ONLY the exact spoken words — never translate, invent, "
+            "complete, or add commentary. If no clear speech is present, "
+            "do not guess a command. "
+            "For noise, silence, clicks, coughing, background chatter, or "
+            "unclear audio return ONLY: [SILENCE]"
         )
     lang_label = "Hindi (Roman script or Devanagari)" if low.startswith("hi") else language
     return (

@@ -48,7 +48,7 @@ from .local_rag import LocalRAGStore
 from .local_router import is_followup_fresh, parse_local_intent
 from .numbers_overlay import NumbersOverlay, parse_number_command
 from .quota import QuotaGuard
-from .voice_guard import is_suspicious_transcript, wav_duration_seconds
+from .voice_guard import DuplicateCommandGuard, is_suspicious_transcript, wav_duration_seconds
 from .remote_server import PhoneRemoteServer
 from .routines import RoutineStore
 from .screen_map_overlay import ScreenMapOverlay
@@ -179,7 +179,7 @@ class ZeroController:
         self.executor.pointer_offset_x = self.cfg.pointer_offset_x
         self.executor.pointer_offset_y = self.cfg.pointer_offset_y
 
-        # Standalone native AI engine (direct Gemini / NVIDIA / OpenRouter / Ollama / Demo)
+        # Standalone native AI engine (direct Gemini / Groq / NVIDIA / Ollama / Demo)
         self.brain = ZeroEngine(
             cfg_getter=lambda: self.cfg,
             capturer=self.capturer,
@@ -1566,6 +1566,26 @@ class ZeroController:
                 self.popover.add_step(f"⏸ Typing stopped ({err_tp}).", "#F5A623")
                 return
 
+        # 0.896) 0-API WEB SEARCH + STANDALONE DOUBLE-CLICK
+        if intent and intent.kind == "web_search" and self.cfg.mode in ("drive", "background"):
+            from .win_platform import open_url_in_browser
+
+            t0 = time.monotonic()
+            target_url = str(intent.args.get("url") or "")
+            _ok_u, used_browser = open_url_in_browser(target_url, "", new_tab=False)
+            lat_ms = (time.monotonic() - t0) * 1000.0
+            self.popover.set_task_title(text)
+            self.popover.add_step(f"⚡ Searched {intent.args.get('engine')} for '{intent.args.get('query')}'  ({lat_ms:.0f} ms · 0 API)", "#34C77B")
+            self.quota.record_request(self._active_provider, instant=True)
+            self._refresh_quota_ui()
+            append_history({"mode": self.cfg.mode, "line": f"Opened {target_url}", "text": text, "latency_ms": lat_ms, "source": "local-search", "status": "ok"})
+            return
+        if intent and intent.kind == "double_click" and self.cfg.mode in ("drive", "background"):
+            dc_query = str(intent.args.get("query") or "").strip()
+            if dc_query and self._execute_desktop_action(dc_query, "open", text):
+                return
+            self.popover.add_step(f"👁 '{dc_query}' not on desktop icons — checking screen visually...", "#38BDF8")
+
         # 0.897) DESKTOP-SCOPED ACTIONS ("open X from desktop", "find X on desktop", "minimize all and open X")
         if intent and intent.kind == "desktop_action":
             d_query = str(intent.args.get("query") or "").strip()
@@ -1842,7 +1862,7 @@ class ZeroController:
                     self.overlay.set_state("done", f"{verb_lbl} {info[:28]}", ttl_s=2.2)
                     self.quota.record_request(self._active_provider, instant=True)
                     self._refresh_quota_ui()
-                    append_history({"mode": self.cfg.mode, "line": f'open "{info}"', "text": text, "latency_ms": lat_ms, "status": "ok"})
+                    append_history({"mode": self.cfg.mode, "line": f'open "{info}"', "text": text, "latency_ms": lat_ms, "status": "ok" if (kind == "switched" or "verified open" in info) else "launched_unverified", "verified": kind == "switched" or "verified open" in info})
                     if self.cfg.speak_replies:
                         self.tts.speak(f"{verb_lbl} {info.split(' (')[0]}", rate=self.cfg.tts_rate)
                     return
@@ -2563,6 +2583,13 @@ class ZeroController:
             return
         clean = text.strip()
         if not clean:
+            self.overlay.set_state("listening" if self.cfg.always_listening else "idle")
+            return
+        _dup_guard = getattr(self, "_dup_cmd_guard", None)
+        if _dup_guard is None:
+            _dup_guard = self._dup_cmd_guard = DuplicateCommandGuard(window_s=3.0)
+        if _dup_guard.is_duplicate(clean, time.monotonic()):
+            append_history({"mode": self.cfg.mode, "line": "stt_duplicate", "text": clean[:80], "source": self.cfg.stt_backend, "status": "ignored"})
             self.overlay.set_state("listening" if self.cfg.always_listening else "idle")
             return
         if is_suspicious_transcript(clean, getattr(self, "_last_wav_dur_s", 0.0)):

@@ -337,6 +337,40 @@ def parse_local_intent(raw_text: str) -> Optional[LocalIntent]:
             action = "find" if verb_raw.startswith(("find", "locate", "where", "show")) else "open"
             return LocalIntent("desktop_action", {"action": action, "query": target_q})
 
+    # 0-API web search: "search X on youtube/google", "open youtube and
+    # search X", Hinglish "youtube pe X search karo" (also normalized form).
+    import urllib.parse as _up
+
+    _search_url = {
+        "youtube": "https://www.youtube.com/results?search_query={q}",
+        "google": "https://www.google.com/search?q={q}",
+    }
+    m_ws = (
+        re.match(r"^(?:open\s+)?(youtube|you\s*tube|google)\s+(?:and\s+)?search\s+(?:for\s+)?(.+)$", text.strip().rstrip("?.!"), re.I)
+        or re.match(r"^search\s+(?:for\s+)?(.+?)\s+(?:on|in)\s+(youtube|you\s*tube|google)$", text.strip().rstrip("?.!"), re.I)
+        or re.match(r"^(youtube|you\s*tube|google)\s+(?:pe|par|mein|me)\s+(.+?)\s+search\s+(?:karo|kar\s*do|kardo)$", low)
+        or re.match(r"^(.+?)\s+(youtube|you\s*tube|google)\s+(?:pe|par|mein|me)\s+search\s+(?:karo|kar\s*do|kardo)$", low)
+    )
+    if m_ws:
+        g = [x.strip() for x in m_ws.groups()]
+        engine = "youtube" if "tube" in g[0].lower() or "tube" in g[1].lower() else "google"
+        query = g[1] if g[0].lower().replace(" ", "") in ("youtube", "google") else g[0]
+        query = query.strip(" ?.!'\"")
+        if query:
+            return LocalIntent("web_search", {
+                "engine": engine, "query": query,
+                "url": _search_url[engine].format(q=_up.quote_plus(query)),
+            })
+
+    # Standalone double-click: "double click (on) itunes", "double-click the
+    # recycle bin" (desktop_action above already covers "...from desktop").
+    m_dc = re.match(r"^double[\s-]?click\s+(?:on\s+)?(?:the\s+|my\s+)?(.+)$", low)
+    if m_dc:
+        dc_q = clean_locate_query(m_dc.group(1))
+        dc_q = re.sub(r"\s+(?:icon|shortcut|app)$", "", dc_q, flags=re.I).strip()
+        if dc_q and dc_q != "it":
+            return LocalIntent("double_click", {"query": dc_q})
+
     # Fast browser address bar navigation ("In the address bar type facebook.com" -> 15.1s LLM -> ~35ms 0-API!)
     _raw_clean = text.strip().rstrip(".")
     m_addr = (

@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased — STT echo fix, 0-API search/double-click, OpenRouter → Groq
+
+### Fixed
+- **Gemini STT hallucination loop**: the STT prompt no longer contains
+  concrete example commands (Gemini echoed them on silence, e.g. opening
+  Edge unprompted). Added prompt-echo/repeated-phrase transcript guard and
+  a 3s duplicate-command debounce. Tip: set a wake word when using
+  always-listening in a room with other people talking.
+- **"Open YouTube and search X" / "search X on google"** are now 0-API
+  local intents (direct search URL), as is standalone
+  **"double click (on) <item>"** (desktop icon scan).
+- **Key failover**: a 429 on Gemini key #1 now walks healthy Gemini keys
+  #2/#3 within one total timeout budget before any cross-vendor fallback;
+  removed the same-vendor hedged secondary that competed for the same keys.
+- **App launch verification**: iTunes + generic exe-stem matching, polls
+  up to 6s for cold starts, and history only says `ok`/`verified` when the
+  window actually arrived (`launched_unverified` otherwise).
+
+### Changed
+- **OpenRouter removed entirely** (unreliable free queue/timeouts) and
+  replaced with **Groq** free tier: Llama 4 Scout 17B vision +
+  Llama 3.3 70B text, OpenAI-compatible, encrypted multi-key pool in
+  Settings → API Keys (free key at console.groq.com, no card).
+  Existing configs with `openrouter:*` auto-migrate to the Groq vision
+  preset; saved OpenRouter pool keys are dropped on first load.
+
 ## Unreleased — MIT license + SignPath code signing prep
 
 ### Added

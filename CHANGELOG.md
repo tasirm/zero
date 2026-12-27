@@ -1,5 +1,40 @@
 # Changelog
 
+## Unreleased — Live Guide & Control
+
+### Added
+- **Barge-in steering**: interrupt a running task by voice/text — stop
+  ("ruko", "band karo"), redirect ("nahi, X karo"), queue ("uske baad X"),
+  pause/resume. Redirect bumps a generation counter so stale steps abort;
+  speculative pre-capture during speech recognition is reused.
+- **Guide mode overlay**: "where is the unmute button?" / "unmute button
+  kahan hai" points, circles and annotates the target **without clicking**
+  (Grounding v2, ambiguity shown as choices); say "next"/"aage" to walk
+  steps. The guided target is remembered, so "click it" still works.
+- **Universal dry-run**: "dry run: <task>" / "pehle dikhao <task>" rehearses
+  any task — planned actions with target, confidence, risk tier and policy
+  decision per step, ghost-click previews, zero execution.
+- **Touch-to-pause**: grabbing the mouse or pressing a key/click while Zero
+  acts pauses the task instantly (say "resume"); Zero's own synthetic input
+  is ignored so it never pauses itself. Confirmation cards ignore approvals
+  for 700 ms after appearing, so the agent cannot self-approve.
+- **Per-app permissions**: first Drive task in an app asks Allow once /
+  Always allow / Just show me / Deny (Skyfall-style), layered on privacy
+  capture consent; inspect/revoke in Settings → Safety & Privacy.
+- **Standing rules**: tick "Always allow this in this app" on a confirmation
+  to learn an allow-rule for that effect+app. Pay/delete/send/run/upload/
+  agree/password-typing are **never** learned; sensitive effects need the
+  explicit opt-in in Settings. Rules are audit-logged and revocable.
+- **Live desktop feed (Skydive-style, opt-in, off by default)**: tray →
+  Live Feed, popover Live button, or say "live on"/"live off". Keyframe
+  mode sends only changed frames/regions (adaptive fps, frame budget,
+  auto-stop, per-app pause, local-only hard gate, data-flow ledger, red
+  LIVE badge). Realtime mode streams change-gated keyframes over the
+  Gemini Live websocket. Honest limit: screenshot APIs cannot ingest true
+  video tokens like Skydive — keyframe mode is the closest equivalent for
+  BYOK models; only streaming providers (Gemini Live) get a live session.
+  Benchmark: `scripts/bench_live_feed.py`.
+
 ## Unreleased — Trust, Workflows & Platform
 
 ### Added

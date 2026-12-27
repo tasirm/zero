@@ -92,6 +92,7 @@ class Bridge(QObject):
     remote_stop = Signal()
     live_text = Signal(str)
     live_state = Signal(bool, str)
+    live_feed_event = Signal(object)
     brain_started = Signal(bool, str)
     screen_map_ready = Signal(list, str)
     wake_requested = Signal()
@@ -132,6 +133,13 @@ class ZeroController:
             enable_audio_io=True,
         )
         self._task_busy = False
+        # Live guide/control bundle state
+        from .control import TaskSteeringCoordinator
+
+        self.steering = TaskSteeringCoordinator()
+        self._guide_session = None
+        self._live_feed = None
+        self._live_feed_on = False
         self._last_power_mode = "normal"
         self._cancel_event = threading.Event()
         self._last_located: dict[str, Any] | None = None
@@ -244,6 +252,9 @@ class ZeroController:
         tray_menu.addSeparator()
         tray_menu.addAction("Settings & API Keys...", lambda: self.open_settings(0))
         tray_menu.addAction("Teach Mode...", lambda: self.open_settings(5))
+        self._tray_live_action = tray_menu.addAction("Live Feed (share screen with model)")
+        self._tray_live_action.setCheckable(True)
+        self._tray_live_action.triggered.connect(lambda checked: self.toggle_live_feed(bool(checked)))
         tray_menu.addAction("About Zero...", lambda: self.open_settings(8))
         tray_menu.addAction("Restart Brain", self.restart_brain_async)
         tray_menu.addSeparator()
@@ -284,6 +295,7 @@ class ZeroController:
         self.bridge.remote_stop.connect(self.stop_all)
         self.bridge.live_text.connect(self._handle_live_text)
         self.bridge.live_state.connect(self._handle_live_state)
+        self.bridge.live_feed_event.connect(self._handle_live_feed_event)
         self.bridge.brain_started.connect(self._on_brain_started)
         self.bridge.screen_map_ready.connect(self._show_screen_map_overlay)
         self.bridge.wake_requested.connect(self._wake_popover)
@@ -356,6 +368,7 @@ class ZeroController:
         from .screen_map import shutdown_ocr_worker
 
         self._cancel_event.set()
+        self.stop_live_feed()
         self.gemini_live.stop()
         self.notes_timers.cancel_all_timers()
         self.remote.stop()
@@ -476,15 +489,9 @@ class ZeroController:
         self.popover.add_step(f"⚡ Speed → {self.cfg.speed_mode.title()} ({fps} fps · {width}px)", "#E13C55")
 
     def toggle_live_mode(self, enabled: bool) -> None:
-        if enabled:
-            ok, msg = self.gemini_live.start(rotation_mode=self.cfg.key_rotation_mode)
-            if not ok:
-                self.popover.add_step(f"⚠ {msg}", "#F5A623")
-                self.popover.live_btn.setChecked(False)
-                return
-            self.popover.add_step(f"🔴 {msg}", "#E13C55")
-        else:
-            self.gemini_live.stop()
+        # Popover Live button = live desktop feed (keyframe or realtime
+        # per Settings > Safety & Privacy > Live mode).
+        self.toggle_live_feed(enabled)
 
     def _handle_live_text(self, text: str) -> None:
         self._handle_say(text)
@@ -494,6 +501,326 @@ class ZeroController:
         self.popover.live_btn.setChecked(on)
         self.popover.live_btn.blockSignals(False)
         self.popover.add_step(f"● Live: {msg}", "#34C77B" if on else "#969CB0")
+
+
+    # ---------------- Live guide/control bundle ----------------
+    def _privacy_center(self):
+        from .config import CONFIG_DIR
+        from .privacy import DataFlowLedger, PrivacyCenter
+
+        return PrivacyCenter(
+            local_only=bool(getattr(self.cfg, "local_only_mode", False)),
+            should_redact=bool(getattr(self.cfg, "redact_pii_in_ocr", True)),
+            capture_allow=list(getattr(self.cfg, "capture_allowed_apps", []) or []),
+            capture_deny=list(getattr(self.cfg, "capture_denied_apps", []) or []),
+            default_capture=str(getattr(self.cfg, "capture_consent_mode", "ask") or "ask"),
+            ledger=DataFlowLedger(CONFIG_DIR / "data_flow.jsonl"),
+        )
+
+    def _policy_engine(self):
+        from .policy import PolicyConfig, PolicyEngine
+
+        return PolicyEngine(PolicyConfig(
+            autonomous=bool(self.cfg.autonomous_mode),
+            confirmations=bool(self.cfg.confirmations),
+            per_effect_overrides=dict(getattr(self.cfg, "policy_overrides", {}) or {}),
+            blocked_apps=list(self.cfg.blocked_apps or []),
+            local_only=bool(getattr(self.cfg, "local_only_mode", False)),
+        ))
+
+    def _scene_elements(self):
+        """Current scene elements (DOM+UIA+OCR+icons) for guide/dry-run grounding."""
+        from .screen_map import build_scene_map
+
+        fg = frontmost_window()
+        target_hwnd = (
+            find_active_popup_hwnd()
+            or (fg.hwnd if fg and fg.pid != os.getpid() and fg.hwnd else 0)
+            or self._last_user_hwnd
+        )
+        frame = self.capturer.grab(
+            "screen", "", self.cfg.frame_max_width, self.cfg.jpeg_quality,
+            self.cfg.blackout_password_managers, force_send=True,
+            blocked_apps=self.cfg.blocked_apps,
+        )
+        elements = build_scene_map(
+            self.uia, frame, active_hwnd=target_hwnd,
+            include_desktop=True, include_taskbar=True, include_ocr=True,
+            include_dom=self.cfg.cdp_enabled, cdp_port=self.cfg.cdp_port,
+            active_exe=(fg.exe if fg else ""), active_title=(fg.title if fg else ""),
+            active_rect=(fg.rect if fg else None),
+            include_icons=self.cfg.enable_icon_matching,
+        )
+        return elements, (fg.exe if fg else "")
+
+    def _run_guide_query(self, query: str) -> bool:
+        """Guide mode: point/circle the target, never click. True if handled."""
+        query = (query or "").strip()
+        if not query:
+            return False
+        try:
+            from .control import GuideSession, build_guide_steps
+            from .screen_map import ground_query
+
+            elements, _exe = self._scene_elements()
+            result = ground_query(elements, query)
+            steps = build_guide_steps(result, query)
+            if not steps:
+                self.popover.add_step(f'🧭 Guide: could not find "{query}" on screen', "#F5A623")
+                return False
+            self._guide_session = GuideSession(steps=steps, query=query)
+            self._show_guide_current()
+            return True
+        except Exception:
+            return False
+
+    def _show_guide_current(self) -> None:
+        session = self._guide_session
+        if session is None or session.current is None:
+            return
+        step = session.current
+        if step.cx is None or step.cy is None:
+            self.popover.add_step(f"🧭 Guide: {step.label} (no on-screen position)", "#F5A623")
+            return
+        total = len(session.steps)
+        idx = session.index + 1 if hasattr(session, "index") else 1
+        self.overlay.show_guide_step(
+            cx=float(step.cx), cy=float(step.cy), label=str(step.label),
+            rect=tuple(step.rect) if getattr(step, "rect", None) else None,
+            step_num=idx, total=total,
+        )
+        hint = " · say 'next'" if total > 1 and idx < total else ""
+        amb = " (multiple matches — say 'next' to see others)" if getattr(session, "needs_choice", False) else ""
+        self.popover.add_step(
+            f"🧭 Guide {session.progress_text()}: {step.label}{amb}{hint} — not clicking",
+            "#34C77B",
+        )
+        self._last_located = {
+            "name": str(step.label), "rect": tuple(step.rect) if getattr(step, "rect", None) else (int(step.cx), int(step.cy), int(step.cx), int(step.cy)),
+            "cx": int(step.cx), "cy": int(step.cy), "source": "guide",
+            "ts": time.monotonic(), "hwnd": self._last_user_hwnd,
+        }
+
+    def _guide_advance(self, delta: int) -> None:
+        session = self._guide_session
+        if session is None:
+            return
+        step = session.next() if delta > 0 else session.back()
+        if step is None:
+            self.popover.add_step("🧭 Guide: end of steps", "#98A1B3")
+            return
+        self._show_guide_current()
+
+    def _run_dry_run(self, task: str) -> None:
+        """Universal dry-run: planned actions + policy per step, zero execution."""
+        task = (task or "").strip()
+        if not task:
+            return
+        try:
+            from .control import DryRunPlanner
+
+            try:
+                elements, exe = self._scene_elements()
+            except Exception:
+                elements, exe = [], ""
+            plan = DryRunPlanner(self._policy_engine()).plan(task, elements=elements, app=exe)
+            summary = plan.summary_text()
+            self.popover.set_task_title(f"Dry run: {task}")
+            for line in summary.splitlines():
+                self.popover.add_step(f"👁 {line}", "#5B8CFF")
+            self.overlay.handle_overlay_event({"kind": "answer", "label": summary[:600], "ttl_ms": 14000})
+            for step in plan.steps:
+                if getattr(step, "cx", None) is not None and getattr(step, "cy", None) is not None:
+                    self.overlay.handle_overlay_event({
+                        "kind": "ghost_click", "x": float(step.cx), "y": float(step.cy),
+                        "label": f"{step.index}. {step.verb} {step.target}"[:44],
+                    })
+            self._last_reply_text = summary[:240]
+        except Exception as exc:
+            self.popover.add_step(f"⚠ Dry-run failed: {scrub_secret(str(exc))[:100]}", "#F5A623")
+
+    def _check_app_permission(self) -> bool:
+        """Per-app permission gate before a Drive task. False = do not execute."""
+        if self.cfg.mode != "drive":
+            return True
+        try:
+            from .config import CONFIG_DIR
+            from .control import AppPermission, AppPermissionStore
+
+            fg = frontmost_window()
+            exe = (fg.exe if fg and fg.pid != os.getpid() else "") or ""
+            if not exe:
+                return True
+            store = AppPermissionStore(CONFIG_DIR / "app_permissions.json")
+            resolved = store.resolve(exe, self._privacy_center())
+            decision = getattr(resolved, "permission", None)
+            value = str(getattr(decision, "value", decision) or "").lower()
+            if value in ("always", "allow", "allow_once"):
+                return True
+            if value == "deny":
+                self.popover.add_step(f"⛔ {exe} is set to Deny — not acting there. Change it in Settings > Safety.", "#F05665")
+                return False
+            if value in ("just_show", "guide_only", "show"):
+                self.popover.add_step(f"🧭 {exe} is 'just show me' — guiding instead of clicking.", "#F5A623")
+                self._run_dry_run(self._last_task_text)
+                return False
+            # ask: prompt once with Skyfall-style choices
+            box = QMessageBox(self.popover)
+            box.setWindowTitle("Allow Zero in this app?")
+            box.setText(f"Zero is about to act in {exe}.\nHow should it behave here?")
+            once_btn = box.addButton("Allow once", QMessageBox.ButtonRole.AcceptRole)
+            always_btn = box.addButton("Always allow", QMessageBox.ButtonRole.AcceptRole)
+            show_btn = box.addButton("Just show me", QMessageBox.ButtonRole.ActionRole)
+            deny_btn = box.addButton("Deny", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is once_btn:
+                store.apply_choice(exe, AppPermission.ALLOW_ONCE, self._privacy_center())
+                return True
+            if clicked is always_btn:
+                store.apply_choice(exe, AppPermission.ALWAYS, self._privacy_center())
+                return True
+            if clicked is show_btn:
+                store.apply_choice(exe, AppPermission.JUST_SHOW, self._privacy_center())
+                self._run_dry_run(self._last_task_text)
+                return False
+            store.apply_choice(exe, AppPermission.DENY, self._privacy_center())
+            return False
+        except Exception:
+            return True
+
+    # ---- live desktop feed ----
+    def toggle_live_feed(self, enabled: bool) -> None:
+        if enabled:
+            self.start_live_feed()
+        else:
+            self.stop_live_feed()
+
+    def start_live_feed(self) -> None:
+        if self._live_feed_on:
+            return
+        try:
+            from .live_feed import LiveFeedConfig, LiveFeedEngine, SessionSinkAdapter, resolve_mode
+
+            cfg = self.cfg
+            feed_cfg = LiveFeedConfig.from_app_config(cfg)
+            feed_cfg.enabled = True  # explicit user toggle = opt-in
+            if feed_cfg.mode == "off":
+                feed_cfg.mode = "keyframe"
+            provider = cfg.provider
+            effective, fallback = resolve_mode(feed_cfg.mode, provider)
+            sink = None
+            if effective == "realtime":
+                # Gemini Live websocket carries frames; engine supplies
+                # change-gated keyframes instead of the internal 1fps pump.
+                self.gemini_live.external_frame_pump = True
+                ok, msg = self.gemini_live.start(rotation_mode=cfg.key_rotation_mode)
+                if not ok:
+                    self.popover.add_step(f"⚠ {msg} — falling back to keyframe feed", "#F5A623")
+                    effective = "keyframe"
+                else:
+                    sink = SessionSinkAdapter(self.gemini_live)
+            feed_cfg.mode = effective
+            self._live_last_frame = None
+
+            def _capture():
+                frame = self.capturer.grab(
+                    "screen", "", 960, 62, cfg.blackout_password_managers,
+                    force_send=True, blocked_apps=cfg.blocked_apps,
+                )
+                if frame is not None:
+                    self._live_last_frame = frame
+                return frame
+
+            engine = LiveFeedEngine(
+                _capture,
+                on_event=lambda evt: self.bridge.live_feed_event.emit(evt),
+                config=feed_cfg,
+                privacy=self._privacy_center(),
+                provider_spec=provider,
+                sink=sink,
+                session_consent=True,  # user explicitly turned live feed on
+            )
+            ok, reason = engine.start()
+            if not ok:
+                self.popover.add_step(f"⛔ Live feed refused: {reason}", "#F05665")
+                if sink is not None:
+                    self.gemini_live.stop()
+                self._sync_live_ui(False)
+                return
+            self._live_feed = engine
+            self._live_feed_on = True
+            self.cfg.live_feed_enabled = True
+            self.cfg.save()
+            self.overlay.set_live_indicator("LIVE")
+            self._sync_live_ui(True)
+            note = f" ({fallback})" if fallback else ""
+            self.popover.add_step(
+                f"🔴 Live feed ON [{effective}] — changed keyframes only, "
+                f"max {cfg.live_feed_max_minutes} min / {cfg.live_feed_frame_budget} frames{note}. "
+                "Say 'live off' to stop.", "#E13C55")
+        except Exception as exc:
+            self.popover.add_step(f"⚠ Live feed failed: {scrub_secret(str(exc))[:120]}", "#F5A623")
+            self._sync_live_ui(False)
+
+    def stop_live_feed(self) -> None:
+        engine = getattr(self, "_live_feed", None)
+        if engine is not None:
+            try:
+                engine.stop()
+            except Exception:
+                pass
+            self._live_feed = None
+        if getattr(self, "_live_feed_on", False):
+            self._live_feed_on = False
+            self.cfg.live_feed_enabled = False
+            try:
+                self.cfg.save()
+            except Exception:
+                pass
+            self.popover.add_step("⏹ Live feed OFF", "#98A1B3")
+        if hasattr(self, "overlay"):
+            self.overlay.set_live_indicator("")
+        self._sync_live_ui(False)
+
+    def _sync_live_ui(self, on: bool) -> None:
+        try:
+            self.popover.live_btn.blockSignals(True)
+            self.popover.live_btn.setChecked(on)
+            self.popover.live_btn.blockSignals(False)
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "_tray_live_action"):
+                self._tray_live_action.setChecked(on)
+        except Exception:
+            pass
+
+    def _handle_live_feed_event(self, evt) -> None:
+        kind = str(getattr(evt, "kind", "") or "")
+        if kind in ("keyframe", "heartbeat"):
+            frame = getattr(self, "_live_last_frame", None)
+            if frame is not None:
+                # Fresh keyframe for engine step loop + barge-in state.
+                self.client.stash_live_frame(frame)
+            return
+        if kind == "paused_blocked_app":
+            self.overlay.set_live_indicator("LIVE PAUSED")
+            self.popover.add_step("⏸ Live feed paused — blocked/private app in front", "#F5A623")
+        elif kind == "resumed":
+            self.overlay.set_live_indicator("LIVE")
+            self.popover.add_step("🔴 Live feed resumed", "#E13C55")
+        elif kind in ("budget_exhausted", "max_duration"):
+            self.popover.add_step(f"⏹ Live feed auto-stopped ({kind.replace('_', ' ')})", "#F5A623")
+            self.stop_live_feed()
+        elif kind == "error":
+            msg = str(getattr(evt, "message", "") or getattr(evt, "reason", ""))
+            self.popover.add_step(f"⚠ Live feed: {msg[:140]}", "#F5A623")
+            self.stop_live_feed()
+        elif kind == "stopped":
+            self.overlay.set_live_indicator("")
+            self._sync_live_ui(False)
+
 
     def show_action_timeline(self) -> None:
         steps = self.timeline.recent(6)
@@ -634,6 +961,42 @@ class ZeroController:
         if is_hinglish_stop(text):
             self.stop_all()
             return
+
+        # 0.0) BARGE-IN steering while a task is running (stop/redirect/queue/
+        # pause/resume by voice or text). Speculative pre-capture already ran
+        # during STT, so a redirect starts with a fresh frame ready.
+        if self._task_busy and getattr(self.cfg, "barge_in_enabled", True):
+            from .control import BargeInKind, parse_barge_in
+
+            barge = parse_barge_in(text, task_running=True)
+            if barge.is_steering:
+                self.tts.stop()
+                if barge.kind is BargeInKind.STOP:
+                    self.steering.request_stop()
+                    self.stop_all()
+                    return
+                if barge.kind is BargeInKind.PAUSE:
+                    self.steering.pause()
+                    self.client.pause_task()
+                    self.popover.add_step("⏸ Paused — say 'resume' to continue", "#F5A623")
+                    return
+                if barge.kind is BargeInKind.RESUME:
+                    self.steering.resume()
+                    self.client.resume_task()
+                    self.popover.add_step("▶ Resumed", "#34C77B")
+                    return
+                if barge.kind is BargeInKind.QUEUE and barge.new_task:
+                    pos = self.steering.queue_next(barge.new_task)
+                    self.client.queue_task(barge.new_task)
+                    self.popover.add_step(f'⏭ Queued (#{pos}): "{barge.new_task}"', "#5B8CFF")
+                    return
+                if barge.kind is BargeInKind.REDIRECT and barge.new_task:
+                    self.steering.redirect(barge.new_task)
+                    self.client.redirect("")  # cancel + drain stale queue
+                    self._task_busy = False
+                    self.popover.add_step(f'↻ Redirected → "{barge.new_task}"', "#E13C55")
+                    self.submit_task(barge.new_task)
+                    return
 
         # 0) CUSTOM VOICE ALIASES (#24): e.g. "study mode", "focus mode", "work setup"
         import re as _re
@@ -787,6 +1150,42 @@ class ZeroController:
 
         # 0.88) FOLLOW-UP TARGET MEMORY via local_router freshness check
         intent = parse_local_intent(text)
+
+        # 0.87) LIVE GUIDE/CONTROL intents: guide walkthrough, universal
+        # dry-run, live feed toggle, pause/resume (0-API, never click).
+        if intent and intent.kind == "guide_next" and self._guide_session is not None:
+            self._guide_advance(1)
+            return
+        if intent and intent.kind == "guide_back" and self._guide_session is not None:
+            self._guide_advance(-1)
+            return
+        if intent and intent.kind == "task_pause" and self._task_busy:
+            self.steering.pause()
+            self.client.pause_task()
+            self.popover.add_step("⏸ Paused — say 'resume' to continue", "#F5A623")
+            return
+        if intent and intent.kind == "task_resume" and (self._task_busy or self.client.is_paused):
+            self.steering.resume()
+            self.client.resume_task()
+            if self._live_feed is not None:
+                try:
+                    self._live_feed.resume()
+                    self.overlay.set_live_indicator("LIVE")
+                except Exception:
+                    pass
+            self.popover.add_step("▶ Resumed", "#34C77B")
+            return
+        if intent and intent.kind == "live_feed":
+            self.toggle_live_feed(bool(intent.args.get("enabled")))
+            return
+        if intent and intent.kind == "dry_run":
+            self._run_dry_run(str(intent.args.get("task") or ""))
+            return
+        if intent and intent.kind == "guide_query" and getattr(self.cfg, "guide_mode_enabled", True):
+            if self._run_guide_query(str(intent.args.get("query") or "")):
+                return
+            # Not grounded locally: fall through to existing locator/vision.
+
         if intent and intent.kind == "icon_action":
             icon_name = str(intent.args["name"])
             do_click = bool(intent.args.get("click"))
@@ -1532,10 +1931,13 @@ class ZeroController:
             self.restart_brain_async()
             return
 
+        if not self._check_app_permission():
+            return
+        self.steering.begin_task(text)
         self.popover.set_task_title(text)
         self.popover.add_step(f"▶ {text}", "#F2F4F8")
         self.overlay.set_state("thinking", "Thinking...")
-        self.hooks.detect_takeover = self.cfg.mode == "drive"
+        self.hooks.detect_takeover = self.cfg.mode == "drive" and getattr(self.cfg, "touch_pause_enabled", True)
 
         # Heuristic for free instant commands vs API request
         low = text.lower()
@@ -1545,6 +1947,8 @@ class ZeroController:
         self.client.send_task(text)
 
     def stop_all(self) -> None:
+        self.steering.request_stop()
+        self.client.pause_event.clear()
         self._stop_requested = True
         self._cancel_event.set()
         self.tts.stop()
@@ -1562,9 +1966,23 @@ class ZeroController:
     def _handle_takeover(self) -> None:
         if not self.hooks.detect_takeover:
             return
-        self._stop_requested = True
         self.drive.release_all()
         self.hooks.detect_takeover = False
+        if getattr(self.cfg, "touch_pause_enabled", True) and self._task_busy:
+            # Touch-to-pause: hold the task, don't kill it. Live feed pauses too.
+            self.steering.pause()
+            self.client.pause_task()
+            if self._live_feed is not None:
+                try:
+                    self._live_feed.pause()
+                except Exception:
+                    pass
+                self.overlay.set_live_indicator("LIVE PAUSED")
+            self.overlay.set_state("paused", "You took over", ttl_s=2.2)
+            self.popover.set_status("Paused (you took over)", "#F5A623", busy=True)
+            self.popover.add_step("⏸ Touch-pause — say 'resume' to continue, Esc×2 to stop", "#F5A623")
+            return
+        self._stop_requested = True
         self.client.send_takeover()
         self.overlay.set_state("paused", "You took over", ttl_s=2.2)
         self.popover.set_status("Paused (you took over)", "#F5A623", busy=False)
@@ -2191,8 +2609,8 @@ class ZeroController:
             )
 
     # ---------------- Confirmations ----------------
-    def _on_confirm_reply(self, confirm_id: str, approved: bool) -> None:
-        self.client.send_confirm_reply(confirm_id, approved)
+    def _on_confirm_reply(self, confirm_id: str, approved: bool, remember: bool = False) -> None:
+        self.client.send_confirm_reply(confirm_id, approved, remember=remember)
         self.popover.add_step("✓ Approved" if approved else "✕ Cancelled", "#34C77B" if approved else "#F5A623")
 
     # ---------------- Brain Events ----------------
@@ -2237,10 +2655,14 @@ class ZeroController:
                 self.popover.add_step(f"⚡ Auto-allowed: {summary[:48]}", "#5B8CFF")
                 self.overlay.set_state("working", f"⚡ {summary[:32]}", ttl_s=1.4)
                 return
+            _eff = str(data.get("effect") or "")
+            _app = str(data.get("app") or "")
             self.confirm_pill.show_request(
                 cid,
                 summary,
                 int(data.get("countdown_s", self.cfg.confirm_timeout_s)),
+                learnable=bool(data.get("learnable")) and getattr(self.cfg, "standing_rules_enabled", True),
+                learn_label=f"Always allow '{_eff}' in {_app or 'this app'}" if _eff else "Always allow this in this app",
             )
             return
 
@@ -2436,11 +2858,19 @@ class ZeroController:
 
     # ---------------- Periodic tick ----------------
     def _wrap_drive_guard(self) -> None:
-        orig_move = self.drive.move
-        def _guarded_move(x: int, y: int) -> None:
-            self.hooks.notify_synthetic_input(0.2)
-            orig_move(x, y)
-        self.drive.move = _guarded_move  # type: ignore[method-assign]
+        # Every synthetic input refreshes the touch-pause ignore window so
+        # Zero's own clicks/typing never trigger touch-to-pause.
+        for name in ("move", "click", "drag", "scroll", "press", "type_text", "hotkey"):
+            orig = getattr(self.drive, name, None)
+            if not callable(orig):
+                continue
+            def _guarded(*args, _orig=orig, **kwargs):
+                self.hooks.notify_synthetic_input(0.35)
+                try:
+                    return _orig(*args, **kwargs)
+                finally:
+                    self.hooks.notify_synthetic_input(0.35)
+            setattr(self.drive, name, _guarded)
 
     # ---------------- Periodic tick ----------------
     def _periodic_tick(self) -> None:

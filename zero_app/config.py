@@ -293,6 +293,18 @@ class AppConfig:
     policy_overrides: dict[str, str] = field(default_factory=dict)  # effect -> allow|confirm|deny
     memory_enabled: bool = True  # User-controlled approved preferences + searchable task history
     teach_mode_enabled: bool = True  # Semantic workflow recording/replay + signed skills
+    # Live guide/control bundle (barge-in, guide, dry-run, touch-pause, standing rules)
+    barge_in_enabled: bool = True  # Interrupt/redirect/queue a running task by voice/text
+    touch_pause_enabled: bool = True  # User mouse/keyboard grab pauses the agent instantly
+    guide_mode_enabled: bool = True  # Point/annotate without clicking ("where is X?")
+    standing_rules_enabled: bool = True  # Learn allow-rules from approvals (never critical effects)
+    learn_from_approval_opt_in: bool = False  # Explicit opt-in required to learn sensitive effects
+    # Skydive-style live desktop feed (OFF by default; explicit opt-in only)
+    live_feed_enabled: bool = False
+    live_feed_mode: str = "keyframe"  # keyframe | realtime | off (realtime needs a streaming provider)
+    live_feed_fps_cap: float = 2.0  # max keyframes/sec sent (adaptive: slower when static)
+    live_feed_max_minutes: int = 30  # hard auto-stop for a live session
+    live_feed_frame_budget: int = 600  # hard cap on keyframes sent per session
     update_check_opt_in: bool = False  # Opt-in GitHub Releases update checks (never auto-install)
     update_channel: str = "stable"  # stable | prerelease
     crash_diagnostics_opt_in: bool = False  # Opt-in redacted diagnostics bundles

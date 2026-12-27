@@ -56,6 +56,33 @@ Crafted by **Tasir** ([@tasirm](https://github.com/tasirm)) · Live site: **[htt
 - **Grounding v2** — Multi-signal element ranking (text/role/state/source/proximity), Hinglish label synonyms, scene dedup, indexed lookup, click verification with recovery, and adaptive capture ROI. Run `scripts/bench_grounding_v2.py` for accuracy@1, ambiguity/wrong-click rates, and p50/p95 latency — not just raw speed.
 - **Distribution** — Fixed EXE release workflow, Inno Setup installer, Winget templates, opt-in update checks, first-run wizard, and opt-in redacted crash diagnostics. See `packaging/README.md` (code signing needs the maintainer's certificate).
 
+## Live Guide & Control (Unreleased)
+
+Borrowed from Skydive/Nūs/Freefall/DeskDive/Skyfall/Claude Duet, adapted to
+Zero's local-first, Hinglish, policy-gated design:
+
+- **Barge-in** — while Zero works, say *"ruko"* (stop), *"nahi, X karo"*
+  (redirect), *"uske baad X"* (queue), *"pause karo"* / *"resume"*.
+- **Guide mode** — *"where is the unmute button?"* / *"unmute button kahan
+  hai"*: Zero points and circles it, never clicks; say *"next"* to walk
+  steps, *"click it"* when you're ready.
+- **Dry-run anything** — *"dry run: open chrome and click send"* or
+  *"pehle dikhao …"*: planned steps with risk/policy per step, ghost
+  previews, nothing executed.
+- **Touch-to-pause** — grab the mouse or press a key and Zero pauses
+  instantly; confirmation cards can't be self-approved by the agent.
+- **Per-app permissions** — Allow once / Always / Just show me / Deny per
+  app; **standing rules** learn "always allow this in this app" from
+  approvals (never for pay/delete/send/run/upload). Manage both in
+  Settings → Safety & Privacy.
+- **Live desktop feed** — tray → **Live Feed**, the popover **Live**
+  button, or *"live on"*. Off by default. Keyframe mode sends only
+  changed frames/regions to your configured model (adaptive fps, frame
+  budget, auto-stop, blocked-app pause, local-only gate, red LIVE badge);
+  realtime mode streams over Gemini Live. Screenshot APIs can't ingest
+  true video tokens like Skydive, so keyframes are the honest equivalent
+  for BYOK models. Tune it in Settings → Safety & Privacy.
+
 ## Quick Start
 
 ```powershell

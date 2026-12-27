@@ -25,6 +25,7 @@ import json
 import re
 import time
 import unicodedata
+import zipfile
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -54,6 +55,8 @@ __all__ = [
     "verify_package",
     "SkillStore",
     "slugify",
+    "SkillImportResult",
+    "import_skills",
 ]
 
 SKILL_FORMAT = "zero-skill"
@@ -826,3 +829,148 @@ class SkillStore:
             if q in haystack or all(w in haystack for w in q.split()):
                 results.append(workflow)
         return results
+
+
+# ---------------------------------------------------------------------------
+# Batch import (multiple .zero-skill files and/or .zip skill packs)
+# ---------------------------------------------------------------------------
+
+MAX_IMPORT_SOURCES = 200          # files/archives per batch
+MAX_ZIP_ENTRIES = 200             # entries inspected per archive
+MAX_SKILLS_PER_ZIP = 100          # .zero-skill entries imported per archive
+MAX_SKILL_BYTES = 1_000_000       # uncompressed size cap per skill package
+MAX_ZIP_TOTAL_BYTES = 10_000_000  # uncompressed skill bytes per archive
+
+
+@dataclass
+class SkillImportResult:
+    """Outcome of a batch import: what landed, what was skipped, what failed."""
+
+    imported: list[str] = field(default_factory=list)
+    # (source label, skill name, reason)
+    skipped: list[tuple[str, str, str]] = field(default_factory=list)
+    # (source label, reason)
+    errors: list[tuple[str, str]] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return bool(self.imported) and not self.errors
+
+    def summary(self) -> str:
+        parts = [f"Imported {len(self.imported)}"]
+        if self.skipped:
+            parts.append(f"skipped {len(self.skipped)} duplicate"
+                         + ("s" if len(self.skipped) != 1 else ""))
+        if self.errors:
+            parts.append(f"{len(self.errors)} failed")
+        text = ", ".join(parts) + "."
+        details = [f"{name} (already exists)" for _src, name, _r in self.skipped]
+        details += [f"{src}: {reason}" for src, reason in self.errors]
+        if details:
+            text += " " + "; ".join(details)
+        return text
+
+
+def _is_traversal_entry(name: str) -> bool:
+    parts = name.replace("\\", "/").split("/")
+    return name.startswith(("/", "\\")) or ".." in parts or ":" in parts[0]
+
+
+def _iter_zip_skills(path: Path, result: SkillImportResult):
+    """Yield (label, workflow) for verified skills inside a .zip pack.
+
+    Non-skill entries (README.md etc.) are ignored. Path-traversal entries
+    and oversized/tampered packages are reported in ``result.errors`` and
+    never extracted to disk — packages are parsed in memory only.
+    """
+    try:
+        archive = zipfile.ZipFile(path)
+    except (OSError, zipfile.BadZipFile) as exc:
+        result.errors.append((path.name, f"not a readable zip: {exc}"))
+        return
+    with archive:
+        infos = archive.infolist()
+        if len(infos) > MAX_ZIP_ENTRIES:
+            result.errors.append(
+                (path.name, f"zip has {len(infos)} entries "
+                            f"(limit {MAX_ZIP_ENTRIES}); nothing imported"))
+            return
+        total = 0
+        count = 0
+        for info in infos:
+            name = info.filename
+            if info.is_dir() or not name.lower().endswith(SKILL_SUFFIX):
+                continue  # README and friends are not skills; ignore quietly
+            label = f"{path.name}:{Path(name).name}"
+            if _is_traversal_entry(name):
+                result.errors.append((label, "unsafe path in zip; rejected"))
+                continue
+            count += 1
+            if count > MAX_SKILLS_PER_ZIP:
+                result.errors.append(
+                    (path.name, f"more than {MAX_SKILLS_PER_ZIP} skills "
+                                "in zip; rest ignored"))
+                return
+            if info.file_size > MAX_SKILL_BYTES:
+                result.errors.append(
+                    (label, f"skill package too large "
+                            f"({info.file_size} bytes, limit {MAX_SKILL_BYTES})"))
+                continue
+            total += info.file_size
+            if total > MAX_ZIP_TOTAL_BYTES:
+                result.errors.append(
+                    (path.name, "zip skill content too large; rest ignored"))
+                return
+            try:
+                text = archive.read(info).decode("utf-8")
+                yield label, import_skill(text)  # verifies SHA-256 integrity
+            except Exception as exc:  # tampered/corrupt: report, keep going
+                result.errors.append((label, str(exc)))
+
+
+def import_skills(store: SkillStore,
+                  sources: Sequence[Union[str, Path]],
+                  overwrite: bool = False) -> SkillImportResult:
+    """Import many ``.zero-skill`` files and/or ``.zip`` packs into *store*.
+
+    Every package is integrity-verified. Failures are collected per file and
+    never abort the batch. A skill whose name (slug) already exists — in the
+    store or earlier in this batch — is skipped and reported, never silently
+    overwritten, unless *overwrite* is True.
+    """
+    result = SkillImportResult()
+    seen = {slugify(n) for n in store.list_names()}
+    paths = [Path(s) for s in sources]
+    if len(paths) > MAX_IMPORT_SOURCES:
+        result.errors.append(
+            ("batch", f"{len(paths)} files selected "
+                      f"(limit {MAX_IMPORT_SOURCES}); nothing imported"))
+        return result
+
+    def accept(label: str, workflow: TeachWorkflow) -> None:
+        slug = slugify(workflow.name)
+        if slug in seen and not overwrite:
+            result.skipped.append((label, workflow.name, "duplicate"))
+            return
+        try:
+            store.save(workflow)
+        except Exception as exc:
+            result.errors.append((label, f"could not save: {exc}"))
+            return
+        seen.add(slug)
+        result.imported.append(workflow.name)
+
+    for path in paths:
+        suffix = path.suffix.lower()
+        if suffix == ".zip":
+            for label, workflow in _iter_zip_skills(path, result):
+                accept(label, workflow)
+        elif suffix == SKILL_SUFFIX:
+            try:
+                accept(path.name, import_skill(path))
+            except Exception as exc:
+                result.errors.append((path.name, str(exc)))
+        else:
+            result.errors.append(
+                (path.name, "not a .zero-skill file or .zip pack"))
+    return result

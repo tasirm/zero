@@ -3,6 +3,10 @@
 ## Unreleased — Trust, Workflows & Platform
 
 ### Added
+- **Teach Mode multi-skill import**: Import… now accepts multiple
+  `.zero-skill` files and/or `.zip` skill packs at once (drag-and-drop onto
+  the Teach tab works too). Each package is integrity-verified; duplicates
+  are skipped and reported, per-file failures never block the rest.
 - **Teach Mode in-app UI**: Settings → **Teach Mode** tab (also tray →
   **Teach Mode…**, or say “teach mode kholo”) to create, preview, run,
   delete, export and import taught skills — previously CLI-only.

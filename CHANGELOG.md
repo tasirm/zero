@@ -3,6 +3,9 @@
 ## Unreleased — Trust, Workflows & Platform
 
 ### Added
+- **Teach Mode in-app UI**: Settings → **Teach Mode** tab (also tray →
+  **Teach Mode…**, or say “teach mode kholo”) to create, preview, run,
+  delete, export and import taught skills — previously CLI-only.
 - **Unified policy engine** (`zero_app/policy.py`): risk tiers and one
   allow/confirm/deny decision API shared by voice, MCP, phone remote,
   routines and plugins; secret-scrubbed JSONL audit timeline;

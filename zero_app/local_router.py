@@ -212,6 +212,8 @@ def parse_local_intent(raw_text: str) -> Optional[LocalIntent]:
         return LocalIntent("self_command", {"action": "keys"})
     if re.fullmatch(r"(?:(?:open|click(?:\s+on)?|show)\s+)?(?:the\s+)?(?:models?\s+in\s+zero|zero(?:'s)?\s+models?)", low):
         return LocalIntent("self_command", {"action": "models"})
+    if re.fullmatch(r"(?:(?:open|click(?:\s+on)?|show|go\s+to)\s+)?(?:the\s+)?(?:teach\s+mode(?:\s+in\s+zero)?|zero(?:'s)?\s+teach\s+mode)(?:\s+(?:kholo|khol\s+do|dikhao))?", low) or re.fullmatch(r"teach\s+mode\s+(?:kholo|khol\s+do|dikhao)", low):
+        return LocalIntent("self_command", {"action": "teach"})
 
     # Instant 0-API identity & greetings (never burn a screenshot + UIA scan + 1.8s LLM call!)
     if re.fullmatch(r"(?:what(?:'s|\s+is)\s+your\s+name|who\s+are\s+you|kya\s+naam\s+hai\s+(?:tumhara|aapka)|(?:tumhara|aapka)\s+naam\s+kya\s+hai|tum\s+kaun\s+ho|aap\s+kaun\s+ho|who\s+r\s+u)", low):

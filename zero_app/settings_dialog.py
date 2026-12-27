@@ -1,5 +1,6 @@
 """Full tabbed Settings & Onboarding dialog: Models/$0 Guard, Encrypted API Keys,
-Voice & Hotkeys, Safety & Privacy, Macros & Per-App Notes, and History/Latency."""
+Voice & Hotkeys, Safety & Privacy, Macros & Per-App Notes, Teach Mode, and
+History/Latency."""
 
 from __future__ import annotations
 
@@ -13,11 +14,14 @@ from PySide6.QtWidgets import (
     QDialog,
     QDoubleSpinBox,
     QFormLayout,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -30,6 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from .config import (
+    CONFIG_DIR,
     AppConfig,
     MODEL_PRESETS,
     load_app_notes,
@@ -38,6 +43,27 @@ from .config import (
 )
 from .credentials import _ensure_migrated, delete_key, get_key, key_pool, set_key
 from .quota import QuotaGuard
+from .teach_mode import (
+    SkillPackageError,
+    SkillStore,
+    TeachRecorder,
+    TeachWorkflow,
+    export_skill,
+    import_skill,
+    plan_replay,
+    slugify,
+)
+
+# Tab indices (kept in one place so tray/popover/voice callers stay in sync).
+TAB_MODELS = 0
+TAB_KEYS = 1
+TAB_VOICE = 2
+TAB_SAFETY = 3
+TAB_MACROS = 4
+TAB_TEACH = 5
+TAB_HISTORY = 6
+TAB_DIAGNOSTICS = 7
+TAB_ABOUT = 8
 
 
 class SettingsDialog(QDialog):
@@ -55,6 +81,8 @@ class SettingsDialog(QDialog):
         on_delete_routine: Callable[[str], None] | None = None,
         on_test_calibration: Callable[[int, int], None] | None = None,
         on_rerun_task: Callable[[str], None] | None = None,
+        skill_store_dir=None,
+        on_run_skill: Callable[[list[str]], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self.cfg = cfg
@@ -67,11 +95,14 @@ class SettingsDialog(QDialog):
         self._on_delete_routine = on_delete_routine
         self._on_test_calibration = on_test_calibration
         self._on_rerun_task = on_rerun_task
+        self._skill_store_dir = skill_store_dir
+        self._skill_store: SkillStore | None = None
+        self._on_run_skill = on_run_skill
         self._key_inputs: dict[str, QLineEdit] = {}
         self._key_status: dict[str, QLabel] = {}
 
         self.setWindowTitle("Zero Settings")
-        self.resize(740, 620)
+        self.resize(840, 640)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
@@ -83,13 +114,14 @@ class SettingsDialog(QDialog):
         self.tabs.addTab(self._build_voice_tab(), "Voice & Extras")
         self.tabs.addTab(self._build_safety_tab(), "Safety & Privacy")
         self.tabs.addTab(self._build_macros_tab(), "Macros & Notes")
+        self.tabs.addTab(self._build_teach_tab(), "Teach Mode")
         self.tabs.addTab(self._build_history_tab(), "History & Latency")
         self.tabs.addTab(self._build_diagnostics_tab(), "Diagnostics")
         self.tabs.addTab(self._build_about_tab(), "About")
         self._diag_loaded = False
         self.tabs.currentChanged.connect(self._on_tab_changed)
-        self.tabs.setCurrentIndex(max(0, min(7, initial_tab)))
-        if initial_tab == 6:
+        self.tabs.setCurrentIndex(max(0, min(TAB_ABOUT, initial_tab)))
+        if initial_tab == TAB_DIAGNOSTICS:
             self._populate_diagnostics()
         root.addWidget(self.tabs, 1)
 
@@ -631,7 +663,380 @@ class SettingsDialog(QDialog):
         layout.addWidget(self.notes_edit, 1)
         return w
 
-    # ---------------- Tab 5: History & Latency Dashboard ----------------
+    # ---------------- Tab 5: Teach Mode ----------------
+    def _get_skill_store(self) -> SkillStore:
+        if self._skill_store is None:
+            directory = self._skill_store_dir or (CONFIG_DIR / "skills")
+            self._skill_store = SkillStore(directory)
+        return self._skill_store
+
+    def _build_teach_tab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        intro = QLabel(
+            "🎓 Teach Mode — teach Zero a task once, then run it again anytime. "
+            "Give it a name and write one command per line (English or Hinglish), "
+            "for example:\n"
+            "    open chrome\n"
+            "    click search box\n"
+            "    type weather today\n"
+            "    press enter\n"
+            "Zero understands each line as a step (which app, which button/field, "
+            "what to do) — check the preview below before saving."
+        )
+        intro.setWordWrap(True)
+        intro.setStyleSheet("color: #98A1B3; font-size: 12px;")
+        layout.addWidget(intro)
+
+        body = QHBoxLayout()
+        body.setSpacing(12)
+
+        # Left: saved skills
+        left = QVBoxLayout()
+        left.setSpacing(8)
+        saved_lbl = QLabel("Your taught skills")
+        saved_lbl.setStyleSheet("font-weight: 600; font-size: 12px;")
+        left.addWidget(saved_lbl)
+        self.teach_list = QListWidget()
+        if getattr(self.cfg, "theme", "dark") == "dark":
+            self.teach_list.setStyleSheet(
+                "QListWidget { background: #171B26; color: #F2F4F8; "
+                "border: 1px solid #2A3040; border-radius: 8px; }"
+                "QListWidget::item:selected { background: #2563EB; }"
+            )
+        self.teach_list.currentItemChanged.connect(self._on_teach_selection)
+        left.addWidget(self.teach_list, 1)
+        self.teach_empty_lbl = QLabel(
+            "No skills taught yet.\nFill in the form on the right and press "
+            "“Save Skill” — it will appear here."
+        )
+        self.teach_empty_lbl.setWordWrap(True)
+        self.teach_empty_lbl.setStyleSheet("color: #98A1B3; font-size: 11.5px;")
+        left.addWidget(self.teach_empty_lbl)
+        left_btns = QHBoxLayout()
+        self.teach_run_btn = QPushButton("▶ Run")
+        self.teach_run_btn.setObjectName("PrimaryBtn")
+        self.teach_run_btn.setToolTip(
+            "Run each step through Zero's normal command path "
+            "(same safety confirmations as voice commands)"
+        )
+        self.teach_run_btn.clicked.connect(self.run_selected_skill)
+        if self._on_run_skill is None:
+            self.teach_run_btn.setEnabled(False)
+            self.teach_run_btn.setToolTip("Running is available from the Zero app")
+        left_btns.addWidget(self.teach_run_btn)
+        preview_btn = QPushButton("Preview Replay")
+        preview_btn.setToolTip("Dry-run only — shows what would happen, clicks nothing")
+        preview_btn.clicked.connect(self.preview_replay)
+        left_btns.addWidget(preview_btn)
+        left.addLayout(left_btns)
+        left_btns2 = QHBoxLayout()
+        export_btn = QPushButton("Export…")
+        export_btn.clicked.connect(lambda: self.export_selected_skill())
+        left_btns2.addWidget(export_btn)
+        import_btn = QPushButton("Import…")
+        import_btn.clicked.connect(lambda: self.import_skill_file())
+        left_btns2.addWidget(import_btn)
+        delete_btn = QPushButton("Delete")
+        delete_btn.clicked.connect(lambda: self.delete_selected_skill())
+        left_btns2.addWidget(delete_btn)
+        left.addLayout(left_btns2)
+        body.addLayout(left, 2)
+
+        # Right: teach / edit form + preview
+        right = QVBoxLayout()
+        right.setSpacing(8)
+        form = QFormLayout()
+        form.setSpacing(8)
+        self.teach_name_edit = QLineEdit()
+        self.teach_name_edit.setPlaceholderText("e.g. Morning news check")
+        form.addRow("Skill name:", self.teach_name_edit)
+        self.teach_desc_edit = QLineEdit()
+        self.teach_desc_edit.setPlaceholderText("What does this skill do? (optional)")
+        form.addRow("Description:", self.teach_desc_edit)
+        right.addLayout(form)
+
+        cmd_lbl = QLabel("Steps — one command per line (English / Hinglish):")
+        cmd_lbl.setStyleSheet("font-weight: 600; font-size: 12px;")
+        right.addWidget(cmd_lbl)
+        self.teach_commands_edit = QPlainTextEdit()
+        self.teach_commands_edit.setPlaceholderText(
+            "open chrome\nclick search box\ntype weather today\npress enter"
+        )
+        self.teach_commands_edit.setFixedHeight(110)
+        self.teach_commands_edit.textChanged.connect(self._refresh_teach_preview)
+        right.addWidget(self.teach_commands_edit)
+
+        prev_lbl = QLabel("What Zero understood (preview — nothing runs yet):")
+        prev_lbl.setStyleSheet("font-weight: 600; font-size: 12px;")
+        right.addWidget(prev_lbl)
+        self.teach_preview_edit = QPlainTextEdit()
+        self.teach_preview_edit.setReadOnly(True)
+        self.teach_preview_edit.setFixedHeight(110)
+        right.addWidget(self.teach_preview_edit)
+
+        right_btns = QHBoxLayout()
+        new_btn = QPushButton("New Skill")
+        new_btn.clicked.connect(self._clear_teach_form)
+        right_btns.addWidget(new_btn)
+        right_btns.addStretch()
+        save_btn = QPushButton("Save Skill")
+        save_btn.setObjectName("PrimaryBtn")
+        save_btn.clicked.connect(self.save_teach_skill)
+        right_btns.addWidget(save_btn)
+        right.addLayout(right_btns)
+
+        self.teach_status_lbl = QLabel("")
+        self.teach_status_lbl.setWordWrap(True)
+        self.teach_status_lbl.setStyleSheet("color: #34C77B; font-size: 11.5px;")
+        right.addWidget(self.teach_status_lbl)
+        body.addLayout(right, 3)
+
+        layout.addLayout(body, 1)
+        self.refresh_teach_skills()
+        self._refresh_teach_preview()
+        return w
+
+    # -- Teach Mode helpers (also used by tests) --
+    @staticmethod
+    def _format_step(index: int, step) -> str:
+        bits = [f"{index}. {step.action}"]
+        if step.element_text:
+            bits.append(f"“{step.element_text}”")
+        if step.role:
+            bits.append(f"({step.role})")
+        if step.app:
+            bits.append(f"in {step.app}")
+        if step.value:
+            bits.append(f"= {step.value!r}")
+        return " ".join(bits) + f"   ← {step.intent}"
+
+    def _teach_workflow_from_form(self) -> TeachWorkflow | None:
+        name = self.teach_name_edit.text().strip()
+        lines = [ln.strip() for ln in
+                 self.teach_commands_edit.toPlainText().splitlines() if ln.strip()]
+        if not name or not lines:
+            return None
+        recorder = TeachRecorder(name, description=self.teach_desc_edit.text().strip())
+        for line in lines:
+            recorder.add_command(line)
+        return recorder.build()
+
+    def _refresh_teach_preview(self) -> None:
+        lines = [ln.strip() for ln in
+                 self.teach_commands_edit.toPlainText().splitlines() if ln.strip()]
+        if not lines:
+            self.teach_preview_edit.setPlainText(
+                "Type steps on the left of this preview — each line becomes one step here."
+            )
+            return
+        recorder = TeachRecorder(self.teach_name_edit.text().strip() or "skill")
+        for line in lines:
+            recorder.add_command(line)
+        self.teach_preview_edit.setPlainText("\n".join(
+            self._format_step(i, step) for i, step in enumerate(recorder.steps, 1)
+        ))
+
+    def refresh_teach_skills(self, select_name: str | None = None) -> None:
+        store = self._get_skill_store()
+        self.teach_list.blockSignals(True)
+        self.teach_list.clear()
+        for meta in store.list_skills():
+            name = str(meta.get("name", ""))
+            description = ""
+            try:
+                description = store.load(name).description
+            except Exception:
+                description = "(could not read this skill file)"
+            text = f"{name} — {meta.get('step_count', 0)} steps"
+            if description:
+                text += f"\n{description}"
+            item = QListWidgetItem(text)
+            item.setData(Qt.ItemDataRole.UserRole, name)
+            self.teach_list.addItem(item)
+            if select_name and name == select_name:
+                self.teach_list.setCurrentItem(item)
+        self.teach_list.blockSignals(False)
+        self.teach_empty_lbl.setVisible(self.teach_list.count() == 0)
+        if select_name:
+            self._on_teach_selection(self.teach_list.currentItem(), None)
+
+    def _selected_skill_name(self) -> str:
+        item = self.teach_list.currentItem()
+        return str(item.data(Qt.ItemDataRole.UserRole)) if item else ""
+
+    def _load_selected_workflow(self) -> TeachWorkflow | None:
+        name = self._selected_skill_name()
+        if not name:
+            self.teach_status_lbl.setText("Select a saved skill first.")
+            return None
+        try:
+            return self._get_skill_store().load(name)
+        except Exception as exc:
+            self.teach_status_lbl.setText(f"Could not load “{name}”: {exc}")
+            return None
+
+    def _on_teach_selection(self, current, _previous) -> None:
+        if current is None:
+            return
+        name = str(current.data(Qt.ItemDataRole.UserRole) or "")
+        if not name:
+            return
+        try:
+            workflow = self._get_skill_store().load(name)
+        except Exception as exc:
+            self.teach_status_lbl.setText(f"Could not load “{name}”: {exc}")
+            return
+        self.teach_name_edit.setText(workflow.name)
+        self.teach_desc_edit.setText(workflow.description)
+        self.teach_commands_edit.blockSignals(True)
+        self.teach_commands_edit.setPlainText("\n".join(workflow.intents))
+        self.teach_commands_edit.blockSignals(False)
+        self._refresh_teach_preview()
+        self.teach_status_lbl.setText(
+            f"Loaded “{workflow.name}” ({len(workflow.steps)} steps). "
+            "Edit and Save to update it, or press Run."
+        )
+
+    def _clear_teach_form(self) -> None:
+        self.teach_list.setCurrentRow(-1)
+        self.teach_name_edit.clear()
+        self.teach_desc_edit.clear()
+        self.teach_commands_edit.clear()
+        self.teach_status_lbl.setText("")
+        self._refresh_teach_preview()
+        self.teach_name_edit.setFocus()
+
+    def save_teach_skill(self) -> bool:
+        workflow = self._teach_workflow_from_form()
+        if workflow is None:
+            self.teach_status_lbl.setText(
+                "Give the skill a name and at least one step, then save."
+            )
+            return False
+        try:
+            self._get_skill_store().save(workflow)
+        except Exception as exc:
+            self.teach_status_lbl.setText(f"Could not save skill: {exc}")
+            return False
+        self.refresh_teach_skills(select_name=workflow.name)
+        self.teach_status_lbl.setText(
+            f"✅ Saved “{workflow.name}” ({len(workflow.steps)} steps). "
+            "It is in your list on the left — press Run anytime."
+        )
+        return True
+
+    def delete_selected_skill(self, confirm: bool = True) -> bool:
+        name = self._selected_skill_name()
+        if not name:
+            self.teach_status_lbl.setText("Select a saved skill first.")
+            return False
+        if confirm:
+            answer = QMessageBox.question(
+                self, "Delete taught skill",
+                f"Delete “{name}”? This cannot be undone.",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+        deleted = self._get_skill_store().delete(name)
+        if deleted:
+            self._clear_teach_form()
+            self.refresh_teach_skills()
+            self.teach_status_lbl.setText(f"Deleted “{name}”.")
+        return deleted
+
+    def export_selected_skill(self, path: str | None = None) -> str:
+        workflow = self._load_selected_workflow()
+        if workflow is None:
+            return ""
+        if not path:
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Export taught skill",
+                f"{slugify(workflow.name)}.zero-skill",
+                "Zero skill (*.zero-skill)",
+            )
+            if not path:
+                return ""
+        try:
+            export_skill(workflow, path=path)
+        except Exception as exc:
+            QMessageBox.warning(self, "Export failed", str(exc))
+            self.teach_status_lbl.setText(f"Export failed: {exc}")
+            return ""
+        self.teach_status_lbl.setText(f"Exported “{workflow.name}” to {path}")
+        return path
+
+    def import_skill_file(self, path: str | None = None) -> bool:
+        if not path:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Import taught skill", "",
+                "Zero skill (*.zero-skill);;All files (*)",
+            )
+            if not path:
+                return False
+        try:
+            workflow = import_skill(path)  # verifies SHA-256 integrity
+        except (SkillPackageError, OSError, ValueError) as exc:
+            QMessageBox.warning(
+                self, "Import failed",
+                f"This skill file could not be verified or read:\n{exc}",
+            )
+            self.teach_status_lbl.setText(f"Import failed: {exc}")
+            return False
+        self._get_skill_store().save(workflow)
+        self.refresh_teach_skills(select_name=workflow.name)
+        self.teach_status_lbl.setText(
+            f"✅ Imported “{workflow.name}” ({len(workflow.steps)} steps) — "
+            "integrity verified."
+        )
+        return True
+
+    def preview_replay(self) -> str:
+        """Dry-run replay plan. Never clicks or types anything."""
+        workflow = self._load_selected_workflow()
+        if workflow is None:
+            return ""
+        plan = plan_replay(workflow, [])
+        lines = [
+            f"Replay preview for “{workflow.name}” — dry-run only, nothing was clicked.",
+            plan.summary(),
+            "",
+        ]
+        for i, resolved in enumerate(plan.steps, 1):
+            lines.append(
+                f"{self._format_step(i, resolved.step)}  [{resolved.status}]"
+            )
+            if resolved.status != "resolved":
+                lines.append(
+                    "    ↳ will look for this on screen when you press Run"
+                )
+        text = "\n".join(lines)
+        self.teach_preview_edit.setPlainText(text)
+        self.teach_status_lbl.setText(
+            "Preview only — press Run to actually do these steps."
+        )
+        return text
+
+    def run_selected_skill(self) -> bool:
+        workflow = self._load_selected_workflow()
+        if workflow is None or self._on_run_skill is None:
+            return False
+        answer = QMessageBox.question(
+            self, "Run taught skill",
+            f"Run “{workflow.name}” ({len(workflow.steps)} steps) now?\n"
+            "Each step goes through Zero's normal safety checks, "
+            "exactly like a voice command.",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+        self._on_run_skill(list(workflow.intents))
+        self.accept()
+        return True
+
+    # ---------------- Tab 6: History & Latency Dashboard ----------------
     def _build_history_tab(self) -> QWidget:
         w = QWidget()
         layout = QVBoxLayout(w)
@@ -691,7 +1096,7 @@ class SettingsDialog(QDialog):
         layout.addLayout(rerun_row)
         return w
 
-    # ---------------- Tab 6: Diagnostics & Self-Health (#10) ----------------
+    # ---------------- Tab 7: Diagnostics & Self-Health (#10) ----------------
     def _build_diagnostics_tab(self) -> QWidget:
         w = QWidget()
         layout = QVBoxLayout(w)
@@ -723,7 +1128,7 @@ class SettingsDialog(QDialog):
         return w
 
     def _on_tab_changed(self, index: int) -> None:
-        if index == 6 and not self._diag_loaded:
+        if index == TAB_DIAGNOSTICS and not self._diag_loaded:
             self._populate_diagnostics()
 
     def _populate_diagnostics(self, force: bool = False) -> None:
@@ -737,7 +1142,7 @@ class SettingsDialog(QDialog):
             self._diag_table.setItem(i, 1, QTableWidgetItem("OK" if r["ok"] else "Attention"))
             self._diag_table.setItem(i, 2, QTableWidgetItem(str(r["detail"])))
 
-    # ---------------- Tab 7: About Zero & Creator Fingerprint ----------------
+    # ---------------- Tab 8: About Zero & Creator Fingerprint ----------------
     def _build_about_tab(self) -> QWidget:
         from . import (
             APP_NAME,

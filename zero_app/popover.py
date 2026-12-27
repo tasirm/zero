@@ -298,7 +298,7 @@ class ZeroPopover(QWidget):
         # ---- Footer ----
         foot = QHBoxLayout()
         hist_btn = QPushButton("History")
-        hist_btn.clicked.connect(lambda: self.on_open_settings(5))
+        hist_btn.clicked.connect(lambda: self.on_open_settings(6))
         foot.addWidget(hist_btn)
         keys_btn = QPushButton("API Keys")
         keys_btn.clicked.connect(lambda: self.on_open_settings(1))

@@ -224,6 +224,10 @@ def parse_local_intent(raw_text: str) -> Optional[LocalIntent]:
         if dry_task:
             return LocalIntent("dry_run", {"task": dry_task})
         guide_q = parse_guide_query(text)
+        # Desktop-scoped "where is X on desktop?" belongs to the desktop
+        # parser below, not the on-screen guide.
+        if guide_q and re.search(r"\s(?:from|on)\s+(?:the\s+|my\s+)?desktop$", low):
+            guide_q = None
         if guide_q:
             return LocalIntent("guide_query", {"query": guide_q})
     except Exception:

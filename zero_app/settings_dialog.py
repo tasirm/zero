@@ -51,6 +51,7 @@ from .teach_mode import (
     TeachWorkflow,
     export_skill,
     import_skill,
+    import_skills,
     plan_replay,
     slugify,
 )
@@ -65,6 +66,34 @@ TAB_TEACH = 5
 TAB_HISTORY = 6
 TAB_DIAGNOSTICS = 7
 TAB_ABOUT = 8
+
+
+class _TeachTabWidget(QWidget):
+    """Teach tab that accepts drag-and-drop of .zero-skill / .zip files."""
+
+    def __init__(self, on_drop_files=None) -> None:
+        super().__init__()
+        self._on_drop_files = on_drop_files
+        self.setAcceptDrops(True)
+
+    @staticmethod
+    def _dropped_paths(event) -> list[str]:
+        mime = event.mimeData()
+        if not mime.hasUrls():
+            return []
+        return [u.toLocalFile() for u in mime.urls()
+                if u.isLocalFile() and u.toLocalFile().lower().endswith(
+                    (".zero-skill", ".zip"))]
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        if self._dropped_paths(event):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        paths = self._dropped_paths(event)
+        if paths and self._on_drop_files is not None:
+            event.acceptProposedAction()
+            self._on_drop_files(paths)
 
 
 class SettingsDialog(QDialog):
@@ -825,7 +854,7 @@ class SettingsDialog(QDialog):
         return self._skill_store
 
     def _build_teach_tab(self) -> QWidget:
-        w = QWidget()
+        w = _TeachTabWidget(on_drop_files=lambda paths: self.import_skill_files(paths))
         layout = QVBoxLayout(w)
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(10)
@@ -892,6 +921,9 @@ class SettingsDialog(QDialog):
         export_btn.clicked.connect(lambda: self.export_selected_skill())
         left_btns2.addWidget(export_btn)
         import_btn = QPushButton("Import…")
+        import_btn.setToolTip(
+            "Import one or many .zero-skill files, or a .zip skill pack. "
+            "You can also drag files onto this tab.")
         import_btn.clicked.connect(lambda: self.import_skill_file())
         left_btns2.addWidget(import_btn)
         delete_btn = QPushButton("Delete")
@@ -1123,14 +1155,37 @@ class SettingsDialog(QDialog):
         self.teach_status_lbl.setText(f"Exported “{workflow.name}” to {path}")
         return path
 
+    def import_skill_files(self, paths: list[str] | None = None) -> bool:
+        """Batch import: many .zero-skill files and/or .zip packs at once.
+
+        Duplicates are skipped (never silently overwritten) and per-file
+        failures are reported in the summary; one bad file never blocks
+        the rest of the pack.
+        """
+        if not paths:
+            paths, _ = QFileDialog.getOpenFileNames(
+                self, "Import taught skills", "",
+                "Zero skills (*.zero-skill *.zip);;"
+                "Zero skill (*.zero-skill);;Skill pack (*.zip);;All files (*)",
+            )
+            if not paths:
+                return False
+        result = import_skills(self._get_skill_store(), list(paths))
+        if result.imported:
+            self.refresh_teach_skills(select_name=result.imported[0])
+        icon = "✅ " if result.imported else "⚠ "
+        self.teach_status_lbl.setText(icon + result.summary())
+        if result.errors and not result.imported:
+            QMessageBox.warning(
+                self, "Import failed",
+                "No skills could be imported:\n" + result.summary(),
+            )
+        return bool(result.imported)
+
     def import_skill_file(self, path: str | None = None) -> bool:
         if not path:
-            path, _ = QFileDialog.getOpenFileName(
-                self, "Import taught skill", "",
-                "Zero skill (*.zero-skill);;All files (*)",
-            )
-            if not path:
-                return False
+            # No explicit path: multi-select dialog (files and/or zip packs).
+            return self.import_skill_files()
         try:
             workflow = import_skill(path)  # verifies SHA-256 integrity
         except (SkillPackageError, OSError, ValueError) as exc:

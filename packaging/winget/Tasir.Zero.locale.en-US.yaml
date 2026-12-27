@@ -1,7 +1,6 @@
 # winget locale manifest template for Tasir.Zero.
 # Replace every __PLACEHOLDER__ before submitting; see README.md in this
-# folder. License is a placeholder on purpose: fill in the repository's
-# actual license identifier once one is chosen - do not guess it here.
+# folder. License: MIT (see LICENSE in the repository root).
 PackageIdentifier: Tasir.Zero
 PackageVersion: "__VERSION__"
 PackageLocale: en-US
@@ -11,7 +10,8 @@ PublisherSupportUrl: https://github.com/tasirm/zero/issues
 Author: Tasir
 PackageName: Zero
 PackageUrl: https://github.com/tasirm/zero
-License: "__LICENSE__"
+License: "MIT"
+LicenseUrl: https://github.com/tasirm/zero/blob/main/LICENSE
 ShortDescription: Voice and screen AI desktop agent for Windows 10 and 11.
 Description: >-
   Zero is a standalone voice and screen AI desktop agent for Windows.

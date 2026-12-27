@@ -98,7 +98,7 @@ jobs:
           Write-Host "SHA256=$hash"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Zero-Windows-EXE
           path: |

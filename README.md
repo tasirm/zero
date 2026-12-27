@@ -6,11 +6,71 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%2F%2010-0078D4?style=flat-square)](#quick-start)
 [![Cost](https://img.shields.io/badge/Cost-%240%20Free%20Tier-34d399?style=flat-square)](#key-features)
 
-**Zero v1.4.0** is a fast, open-source autonomous **AI voice & screen desktop agent for Windows 11 & 10** — built as a **$0 free-tier alternative to OpenAI Skydive** and a Windows-first alternative to **DeskDive**.
+**Zero** is a fast, local-first autonomous **AI voice & screen desktop agent for Windows 11 & 10** — a **$0 free-tier alternative to OpenAI Skydive**, and a Windows-first alternative to DeskDive and Nūs. Talk to your computer in **English or Hinglish**, watch Zero click/type/navigate, interrupt it mid-task, ask it to *show* you where something is instead of clicking, teach it workflows once and replay them, and keep full control with a unified policy engine, per-app permissions, and a privacy centre.
 
 Crafted by **Tasir** ([@tasirm](https://github.com/tasirm)) · Live site: **[https://askzero.vercel.app](https://askzero.vercel.app)**
 
-> *Standalone native Python engine with a warm compiled C# UIAutomationClient daemon — supports Gemini 3.1 Flash-Lite (`~0.8 s` Vision), Gemini Live WebSocket, NVIDIA Nemotron, OpenRouter, Ollama, LM Studio, and any custom OpenAI-compatible LLM or ASR API.*
+> *Standalone native Python engine with a warm compiled C# UIAutomationClient daemon — supports Gemini 3.1 Flash-Lite (`~0.8 s` vision), Gemini Live WebSocket, NVIDIA Nemotron, OpenRouter, Ollama, LM Studio, and any custom OpenAI-compatible LLM or ASR API. Bring your own keys or run fully local — no subscription, no usage hours.*
+
+---
+
+## Why Zero?
+
+|  | OpenAI Skydive | Nūs | **Zero** |
+| --- | --- | --- | --- |
+| Price | ChatGPT Pro from $100/mo, ~5 hrs/week base tier | Free, open source | **Free, BYOK / local models, no hour metering** |
+| Platform | macOS 26+ / Windows | Windows / Mac beta | **Windows 11/10 first** |
+| Screen processing | OpenAI cloud, live video stream | Your chosen provider | **Local-first; cloud only if you configure it; local-only hard gate** |
+| Languages | English-first | English-first | **English + Hinglish voice routing** |
+| Teach workflows | — | Routines | **Teach Mode 2.0 semantic skills, signed `.zero-skill` packs, multi-import** |
+| Safety model | Pauses before sensitive steps | Hands off until enabled | **Unified policy engine, per-app permissions, standing rules, audit timeline, undo journal** |
+| Live perception | True video-token stream | Screenshot on ask | **Change-gated keyframe live feed + Gemini Live realtime streaming** |
+
+---
+
+## Key Features
+
+### Talk, interrupt, steer
+- **Barge-in** — while Zero works, say *"ruko"* (stop), *"nahi, X karo"* (redirect), *"uske baad X"* (queue), *"pause karo"* / *"resume"*. Stale steps are aborted safely; speculative pre-capture during speech makes redirects fast. Esc×2 stops everything.
+- **Guide mode** — *"where is the unmute button?"* / *"unmute button kahan hai"*: Zero points, circles and annotates **without clicking**. Ambiguous targets become numbered choices instead of a guess; say *"next"* to walk steps, *"click it"* when you're ready.
+- **Dry-run anything** — *"dry run: open chrome and click send"* or *"pehle dikhao …"*: planned steps with target/confidence/risk/policy per step and ghost-click previews. Nothing executes.
+- **Touch-to-pause** — grab the mouse or press a key and Zero pauses instantly (it never pauses itself). Confirmation cards can't be self-approved by the agent.
+
+### Teach Mode 2.0
+- Teach a workflow once as **semantic steps** (app + role + element + intent, not just coordinates), replay it with ambiguity detection, and share it as a `.zero-skill` package with SHA-256 integrity and optional HMAC signing.
+- **Find it in the app:** right-click the Zero tray icon → **Teach Mode…**, or Settings → **Teach Mode** tab, or say/type *"teach mode kholo"*.
+- Teach with one command per line (English/Hinglish), preview what Zero understood, Preview Replay, then Run through the normal policy/confirmation path.
+- **Import many skills at once:** multi-select `.zero-skill` files, import a whole `.zip` skill pack, or drag-and-drop onto the tab. Duplicates are skipped and reported — never silently overwritten; one bad file never blocks the rest.
+
+### Live desktop feed
+- Tray → **Live Feed**, the popover **Live** button, or say *"live on"*. **Off by default**, explicit opt-in, red LIVE badge while running.
+- **Keyframe mode (any vision model):** continuous capture with tile-grid frame differencing, perceptual hash and changed-region extraction — only meaningful keyframes/ROIs reach the model. Measured **99% fewer frames** on a static desktop, 80–95% during activity, ~1 ms/frame decision latency (`scripts/bench_live_feed.py`).
+- **Realtime mode:** streams change-gated keyframes over the Gemini Live websocket, with provider capability detection and honest fallback. Screenshot APIs can't ingest true video tokens like Skydive, so keyframes are the BYOK equivalent.
+- **Privacy/cost gates:** local-only mode refuses cloud feed, blocked/private apps auto-pause it, password-manager blackout applies, max-duration + frame-budget auto-stop, data-flow ledger entry per emitted frame. Local capture/diffing is free; cloud keyframes draw on your provider quota — caps keep that bounded.
+
+### Trust, privacy & control
+- **Unified policy engine** — one risk-tiered allow/confirm/deny decision for voice, MCP, phone remote, routines and plugins. Sensitive actions (send/delete/pay/upload/run/agree) confirm **even in autonomous mode**; ordinary actions stay instant. Every decision lands in a secret-scrubbed audit timeline with a checkpoint/undo journal.
+- **Per-app permissions** — Allow once / Always allow / Just show me / Deny per app, layered on capture consent (deny wins), inspectable/revocable in Settings → Safety & Privacy.
+- **Standing rules** — confirmations can teach *"always allow 'close' in Chrome"*; never learned for pay/delete/send/run/upload/agree/passwords. Audit-logged and revocable.
+- **Privacy Centre** — local-only hard gate (cloud providers blocked), per-app capture consent, PII/secret redaction on by default, data-flow ledger (metadata only). Inspect: `python -m zero_app.cli privacy`.
+- **Memory Vault** — approved preferences, searchable task history, per-app notes you can inspect/export/forget: `python -m zero_app.cli memory inspect|search|forget|export`.
+- **Guardrails** — intent-negation parser (*"don't send that"*), duplicate-action ledger, `SecureFocus` password-field block, Gmail recipient verifier, capture-excluded HUD, untrusted-screen isolation.
+
+### Speed & vision
+- **Grounding v2** — multi-signal element ranking (text/role/state/source/proximity), Hinglish label synonyms (*"bhejo"* → Send), scene dedup, trigram indexed lookup, click verification with recovery, adaptive capture ROI. Benchmark: **99.0% accuracy@1, 0% wrong-click rate** on 300 synthetic scenes; 1,500-element lookup **58 ms → 1.4 ms p50 (41×)**. Run `scripts/bench_grounding_v2.py`.
+- **6-layer screen perception** — loopback Chromium CDP DOM bridge, warm C# BFS UIA daemon, Desktop icons, Taskbar, Pillow icon matcher, prewarmed offline Windows OCR. `Ctrl+Shift+M` opens the interactive Screen Map.
+- **Zero-API instant actions** — open apps/URLs, new tab, minimize/close, dialog buttons, Explorer shortcuts and more run locally in milliseconds with no model call.
+- **Offline desktop RAG** — *"index folder <path>"*, *"search my notes for …"* — SQLite FTS5, ~1.6 ms queries, citation cards, zero cloud uploads.
+
+### Models & integrations
+- **$0 free-tier multi-key pools** — Gemini, NVIDIA Nemotron, OpenRouter with encrypted keys and automatic 429 failover; or **Ollama / LM Studio / vLLM / any OpenAI-compatible endpoint** for fully local operation.
+- **Hinglish & Indian English voice** — adaptive VAD, streaming partial captions, Gemini Live websocket, local Whisper/WinRT ASR, Edge neural TTS.
+- **MCP server** — connect Claude Code, Cursor or Codex to Zero's desktop tools (`python -m zero_app.zero_mcp`); write tools are policy-gated with read-only/destructive annotations.
+- **MCP client + app skills** — Zero consumes MCP servers (GitHub/Gmail/Calendar/Notion templates, opt-in, no bundled credentials) and routes English/Hinglish requests to app skills, combining APIs with screen control.
+- **Phone remote, routines, macros, clipboard history, workspaces** — control Zero from your phone, schedule routines, one-click macro pills.
+
+### Distribution
+- Fixed EXE release workflow (builds `run.pyw`, versioned asset + SHA256 checksum), Inno Setup per-user installer, Winget templates, opt-in update checks, first-run wizard, opt-in redacted crash diagnostics. See `packaging/README.md` — code signing needs the maintainer's certificate.
 
 ---
 
@@ -22,66 +82,32 @@ Crafted by **Tasir** ([@tasirm](https://github.com/tasirm)) · Live site: **[htt
 | **Open new tab (`Ctrl+T`)** | **`85 ms`** | 0-API local routing (`new_tab`) |
 | **Bare URL / domain (`facebook.com`)** | **`~50–100 ms`** | 0-API local launch (`open_url` / `search_domain`) |
 | **Minimize / maximize `<app>`** | **`<15 ms`** | 0-API `SW_MINIMIZE` / `SW_MAXIMIZE` (hyphen/space fuzzy) |
-| **Minimize all + Desktop icon open** | **`715 ms`** | C# `SysListView32` scan (`84 ms` / 45 icons) + double-click |
-| **Warm C# BFS UIA scan** | **`334 ms` (`49 el`)** | `13.3×` throughput vs Python COM (`2 el`) |
+| **Warm C# BFS UIA scan** | **`334 ms` (`49 el`)** | `13.3×` throughput vs Python COM |
 | **Local `aim()` click-snap** | **`18–74 µs`** | Replaces extra zoom-crop HTTP round-trips |
-| **Warm offline WinRT OCR (`BMP`)** | **`51 ms`** | Prewarmed on startup · `0.0 ms` when UIA covers window |
+| **Warm offline WinRT OCR (`BMP`)** | **`51 ms`** | Prewarmed on startup |
 | **Local SQLite FTS5 RAG query** | **`1.6 ms`** | Offline notes/PDF search with citation cards |
 | **Gemini 3.1 Flash-Lite Vision (`896px q=55`)** | **`~807 ms`** | `4.9×` faster than `gemini-3.5-flash-lite` (`3.98 s`) |
-| **Gemini Live WebSocket (`native-audio`)** | **`496 ms` setup / `645 ms` 1st chunk** | Persistent bidi WS with `outputAudioTranscription` |
-| **Coordinate round-trip accuracy** | **`0.36 px` mean / `1.14 px` max** | Multi-monitor + mixed-DPI verified |
+| **Grounding v2 accuracy@1** | **`99.0%`** | 300 synthetic scenes, 0% wrong-click, 100% ambiguity detection |
+| **Grounding v2 lookup (1,500 elements)** | **`1.42 ms` p50** | Indexed, 41× faster than linear scan |
+| **Live feed frame reduction** | **`80–99%`** | Change-gated keyframes vs naive fps, ~1 ms/frame decision |
 
 ---
 
-## Key Features
+## Voice Command Cheat Sheet
 
-- **$0 Free-Tier Multi-Key Pools & Custom Local APIs** — Rotate encrypted keys across **Google Gemini** (`gemini-3.1-flash-lite` default + `thinkingLevel: "MINIMAL"`), **NVIDIA Nemotron (NIM)**, and **OpenRouter** with automatic `429` failover — or connect **Ollama**, **LM Studio**, **vLLM**, or any **custom OpenAI-compatible LLM / Whisper-compatible ASR URL** (for any language).
-- **Warm C# BFS UIA Daemon + Local `aim()` Click-Snap** — Compiled .NET `UIAutomationClient` with `CacheRequest` scans browser tabs/toolbars first (BFS) and enumerates Desktop icons in **`84 ms`**. `aim()` snaps clicks to exact control centers in **`18–74 µs`** (with `ctypes` `WindowFromPoint` hit-testing in `86 µs`).
-- **Desktop Minimize-All & Zero-API Instant Actions** — `"open Zero from desktop"` minimizes all apps cleanly (`Shell.Application().MinimizeAll()`), locates the exact Desktop icon (`SysListView32` + OCR fallback), and double-clicks it. Also supports bare URLs (`facebook.com`), `"search github.com for fastapi"`, `"minimize anti-gravity"`, `"close chrome"`, `"show me numbers"` numbered badges, Hinglish browser tab control, dialog buttons (`yes`/`ok`/`cancel`), and Explorer shortcuts.
-- **6-Layer Screen Perception & Browser Precision** — Loopback Chromium **CDP DOM bridge** (with 30s closed-port negative cache), C# BFS UIA, Desktop icons, Taskbar, pure-Pillow **icon NCC matcher** (`6/6`), and prewarmed offline **`Windows.Media.Ocr` (`BMP`)**. Press **`Ctrl+Shift+M`** for the interactive Screen Map overlay or ask `"what is on my screen"`.
-- **Offline Desktop RAG (SQLite FTS5)** — Say `"index folder <path>"` and `"search my notes for ..."` to query local docs/notes in **`1.6 ms`** with citation cards — zero cloud uploads.
-- **Safety & Privacy Guardrails** — Intent negation parser, SHA-256 duplicate-action ledger, `SecureFocus` password-field typing block, local Gmail compose recipient verifier, `WDA_EXCLUDEFROMCAPTURE` HUD, password-manager blackout, OCR secret/Luhn/JWT/PII redaction, and `<screen_data trust="untrusted">` isolation.
-- **Hinglish & Indian English Voice + Gemini Live** — Adaptive VAD (`0.42 s` cutoff), streaming partial captions, fixed **Gemini Live WebSocket** (`outputAudioTranscription` + `sessionResumption` + `contextWindowCompression` + `NON_BLOCKING` tools), local `windows-local`/Whisper ASR, and Edge Neural TTS.
-- **MCP Server Included** — Connect Zero safely to Claude Code, Cursor, or Codex via stdio JSON-RPC (`python -m zero_app.zero_mcp`, including `zero_rag_search`; legacy alias `zero_app.igris_mcp` preserved).
+| Say | Zero does |
+| --- | --- |
+| *"open chrome"*, *"facebook.com"*, *"minimize chrome"* | Instant local actions, 0 API |
+| *"ruko"* / *"nahi, X karo"* / *"uske baad X"* | Stop / redirect / queue mid-task |
+| *"where is the search box?"* / *"search box kahan hai"* | Guide mode: points, doesn't click |
+| *"dry run: …"* / *"pehle dikhao …"* | Plans and previews, executes nothing |
+| *"teach mode kholo"* | Opens the Teach Mode tab |
+| *"live on"* / *"live off"* | Starts/stops the live desktop feed |
+| *"what is on my screen"* | Describes the current screen |
+| *"search my notes for …"* | Offline RAG over your indexed folders |
+| Esc ×2 | Stop everything immediately |
 
 ---
-
-## Trust, Workflows & Platform (Unreleased)
-
-- **Unified Policy Engine** — One risk-tiered allow/confirm/deny decision API for voice, MCP, phone remote, routines and plugins. Sensitive actions (send/delete/pay/upload/run/agree) confirm **even in autonomous mode**; ordinary actions stay instant. Every decision lands in a secret-scrubbed audit timeline (`~/.zero-ai/audit.jsonl`).
-- **Teach Mode 2.0** — Record a workflow once as semantic steps (app + role + element + intent, not just coordinates), replay it with ambiguity detection instead of guessing, and share it as a `.zero-skill` package with SHA-256 integrity and optional HMAC signing. **Find it in the app:** right-click the Zero tray icon → **Teach Mode…**, or Settings → **Teach Mode** tab, or just say/type *“teach mode kholo”*. There you can teach a skill (name + one command per line), preview what Zero understood, run it, and export/import `.zero-skill` files — **Import…** accepts many files at once or a whole `.zip` skill pack (duplicates are skipped and reported, never silently overwritten), and you can drag files onto the tab.
-- **MCP Client + App Skills** — Zero can now *consume* MCP servers (GitHub/Gmail/Calendar/Notion templates included, opt-in, no bundled credentials) and route English/Hinglish requests to app skills, combining APIs with screen control. Write-like MCP tools are policy-gated.
-- **Privacy Centre** — Local-only hard gate (cloud providers blocked), per-app capture consent, PII/secret redaction on by default, and a data-flow ledger showing which provider received each screenshot/audio/text (metadata only). Inspect it with `python -m zero_app.cli privacy`.
-- **Memory Vault** — Approved preferences, searchable task history, and per-app notes you can inspect, export, or forget: `python -m zero_app.cli memory inspect|search|forget|export`.
-- **Grounding v2** — Multi-signal element ranking (text/role/state/source/proximity), Hinglish label synonyms, scene dedup, indexed lookup, click verification with recovery, and adaptive capture ROI. Run `scripts/bench_grounding_v2.py` for accuracy@1, ambiguity/wrong-click rates, and p50/p95 latency — not just raw speed.
-- **Distribution** — Fixed EXE release workflow, Inno Setup installer, Winget templates, opt-in update checks, first-run wizard, and opt-in redacted crash diagnostics. See `packaging/README.md` (code signing needs the maintainer's certificate).
-
-## Live Guide & Control (Unreleased)
-
-Borrowed from Skydive/Nūs/Freefall/DeskDive/Skyfall/Claude Duet, adapted to
-Zero's local-first, Hinglish, policy-gated design:
-
-- **Barge-in** — while Zero works, say *"ruko"* (stop), *"nahi, X karo"*
-  (redirect), *"uske baad X"* (queue), *"pause karo"* / *"resume"*.
-- **Guide mode** — *"where is the unmute button?"* / *"unmute button kahan
-  hai"*: Zero points and circles it, never clicks; say *"next"* to walk
-  steps, *"click it"* when you're ready.
-- **Dry-run anything** — *"dry run: open chrome and click send"* or
-  *"pehle dikhao …"*: planned steps with risk/policy per step, ghost
-  previews, nothing executed.
-- **Touch-to-pause** — grab the mouse or press a key and Zero pauses
-  instantly; confirmation cards can't be self-approved by the agent.
-- **Per-app permissions** — Allow once / Always / Just show me / Deny per
-  app; **standing rules** learn "always allow this in this app" from
-  approvals (never for pay/delete/send/run/upload). Manage both in
-  Settings → Safety & Privacy.
-- **Live desktop feed** — tray → **Live Feed**, the popover **Live**
-  button, or *"live on"*. Off by default. Keyframe mode sends only
-  changed frames/regions to your configured model (adaptive fps, frame
-  budget, auto-stop, blocked-app pause, local-only gate, red LIVE badge);
-  realtime mode streams over Gemini Live. Screenshot APIs can't ingest
-  true video tokens like Skydive, so keyframes are the honest equivalent
-  for BYOK models. Tune it in Settings → Safety & Privacy.
 
 ## Quick Start
 
@@ -98,10 +124,17 @@ python -m venv .venv
 .\launch.bat
 ```
 
+### Build the Windows EXE + installer
+
+```powershell
+.\packaging\build_installer.ps1 -Version 1.5.0
+# -> dist\Zero.exe (+ Zero-1.5.0-setup.exe when Inno Setup is installed)
+```
+
 ### Prerequisites
 - Windows 11 or Windows 10 (64-bit)
 - Python 3.11+
-- Zero external binaries required — runs natively with optional free API keys (or local Ollama/LM Studio/Whisper endpoints):
+- No external binaries required — runs natively with optional free API keys (or local Ollama/LM Studio/Whisper endpoints):
   - [Google AI Studio (Gemini 3.1 Flash-Lite)](https://aistudio.google.com/apikey)
   - [NVIDIA Build (Nemotron NIM)](https://build.nvidia.com)
   - [OpenRouter Free](https://openrouter.ai/keys)
@@ -123,18 +156,34 @@ python -m venv .venv
 
 ---
 
+## CLI
+
+```powershell
+python -m zero_app.cli privacy          # privacy centre + data-flow ledger
+python -m zero_app.cli memory inspect   # memory vault: inspect/search/forget/export
+python -m zero_app.cli skills route "github issues dikhao"
+python -m zero_app.cli teach list       # taught skills
+python -m zero_app.cli audit            # policy audit timeline
+```
+
+---
+
 ## Running Tests & Benchmarks
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -v
 .\.venv\Scripts\python.exe scripts\bench_grounding.py
+.\.venv\Scripts\python.exe scripts\bench_grounding_v2.py
+.\.venv\Scripts\python.exe scripts\bench_live_feed.py
 .\.venv\Scripts\python.exe scripts\bench_speed.py
 .\.venv\Scripts\python.exe scripts\bench_compare.py
-.\.venv\Scripts\python.exe scripts\bench_grounding_v2.py
-.\.venv\Scripts\python.exe -m zero_app.cli privacy
 ```
 
 ---
+
+## Contributing & Safety
+
+Zero is developed by Tasir with AI coding agents (Muse + Google Antigravity) sharing this repository — see `AGENTS.md` for the branch/PR contract, `CONTRIBUTING.md` for humans, and `SECURITY.md` for the safety model and reporting. Destructive actions always confirm; screen content is treated as untrusted input; screenshots/audio leave the machine only for a provider you configured.
 
 ## Author
 - **Creator:** Tasir — GitHub [@tasirm](https://github.com/tasirm)

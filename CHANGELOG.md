@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased — Settings window resize fix + smaller default
+
+### Fixed
+- **Settings no longer opens full-height**: default size is 840×720
+  (height capped at ~85% of the available screen), left side and
+  vertically centred, with desktop visible above and below. Your
+  chosen size/position is remembered for next time.
+- **Resizing actually works**: every Settings tab now scrolls, so tab
+  content minimum heights can no longer force the window tall or
+  block shrinking; edge/corner drags use consistent client
+  coordinates, an app-level mouse filter (child widgets can't eat
+  edge drags), mouse grab during the drag, and a native size grip.
+
 ## Unreleased — Settings/Teach UX: minimise, hide-on-tap, multi-point, resize
 
 ### Changed

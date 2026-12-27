@@ -5,7 +5,9 @@ History/Latency."""
 from __future__ import annotations
 
 import datetime
+import json
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Callable
 
 from PySide6.QtCore import QEvent, QPoint, Qt
@@ -29,6 +31,8 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSizeGrip,
+    QSizePolicy,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -92,6 +96,62 @@ def left_aligned_geometry(available, size, margin: int = 12):
     else:
         y = ay + (ah - h) // 2
     return (x, y, w, h)
+
+
+DEFAULT_WIDTH = 840
+DEFAULT_HEIGHT = 720
+SETTINGS_GEOMETRY_FILE = "settings_window.json"
+
+
+def default_settings_geometry(available, remembered=None, margin: int = 12):
+    """Default Settings geometry: left side, never full-height.
+
+    Width ~840, height min(720, ~85% of available height) so there is
+    always visible desktop above/below; vertically centred. A valid
+    remembered (x, y, w, h) from a previous session wins, clamped into
+    the available area and to the resize minimums.
+    """
+    ax, ay, aw, ah = (int(v) for v in available)
+    margin = max(0, int(margin))
+    if remembered:
+        try:
+            x, y, w, h = (int(v) for v in remembered)
+            w = max(RESIZE_MIN_WIDTH, min(w, max(RESIZE_MIN_WIDTH, aw - 2 * margin)))
+            h = max(RESIZE_MIN_HEIGHT, min(h, max(RESIZE_MIN_HEIGHT, ah - 2 * margin)))
+            x = max(ax + margin, min(x, ax + aw - w - margin))
+            y = max(ay + margin, min(y, ay + ah - h - margin))
+            return (x, y, w, h)
+        except Exception:
+            pass
+    w = min(DEFAULT_WIDTH, max(RESIZE_MIN_WIDTH, aw - 2 * margin))
+    h = min(DEFAULT_HEIGHT, max(RESIZE_MIN_HEIGHT, int(ah * 0.85)))
+    h = min(h, max(RESIZE_MIN_HEIGHT, ah - 2 * margin))
+    x = ax + margin
+    y = ay + max(margin, (ah - h) // 2)
+    return (x, y, w, h)
+
+
+def load_remembered_geometry(path=None):
+    """Remembered Settings (x, y, w, h) from disk, or None."""
+    try:
+        target = Path(path) if path else CONFIG_DIR / SETTINGS_GEOMETRY_FILE
+        data = json.loads(target.read_text(encoding="utf-8"))
+        geo = tuple(int(data[k]) for k in ("x", "y", "width", "height"))
+        return geo if geo[2] > 0 and geo[3] > 0 else None
+    except Exception:
+        return None
+
+
+def save_remembered_geometry(geometry, path=None) -> None:
+    """Persist Settings geometry (best-effort; never blocks closing)."""
+    try:
+        target = Path(path) if path else CONFIG_DIR / SETTINGS_GEOMETRY_FILE
+        target.parent.mkdir(parents=True, exist_ok=True)
+        x, y, w, h = (int(v) for v in geometry)
+        target.write_text(json.dumps(
+            {"x": x, "y": y, "width": w, "height": h}), encoding="utf-8")
+    except Exception:
+        pass
 
 
 # ---------------- Easy resize from all sides (pure helpers) ----------------
@@ -225,6 +285,20 @@ class _TeachTabWidget(QWidget):
         if paths and self._on_drop_files is not None:
             event.acceptProposedAction()
             self._on_drop_files(paths)
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        # Forward drops landing on the wrapping scroll viewport.
+        if event.type() == QEvent.Type.DragEnter:
+            if self._dropped_paths(event):
+                event.acceptProposedAction()
+                return True
+        elif event.type() == QEvent.Type.Drop:
+            paths = self._dropped_paths(event)
+            if paths and self._on_drop_files is not None:
+                event.acceptProposedAction()
+                self._on_drop_files(paths)
+                return True
+        return super().eventFilter(watched, event)
 
 
 
@@ -373,6 +447,7 @@ class SettingsDialog(QDialog):
         on_rerun_task: Callable[[str], None] | None = None,
         skill_store_dir=None,
         on_run_skill: Callable[[list[str]], None] | None = None,
+        geometry_path=None,
     ) -> None:
         super().__init__(parent)
         self.cfg = cfg
@@ -395,11 +470,13 @@ class SettingsDialog(QDialog):
         self._resize_start_pos = None
         self._resize_start_geo = None
         self._multi_session = None
+        self._geometry_path = geometry_path
+        self._resize_grabbed = False
         self._key_inputs: dict[str, QLineEdit] = {}
         self._key_status: dict[str, QLabel] = {}
 
         self.setWindowTitle("Zero Settings")
-        self.resize(840, 640)
+        self.resize(DEFAULT_WIDTH, DEFAULT_HEIGHT)
         self.setMinimumSize(RESIZE_MIN_WIDTH, RESIZE_MIN_HEIGHT)
         self.setMouseTracking(True)
 
@@ -408,15 +485,20 @@ class SettingsDialog(QDialog):
         root.setSpacing(12)
 
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_models_tab(), "Models & $0")
-        self.tabs.addTab(self._build_keys_tab(), "API Keys")
-        self.tabs.addTab(self._build_voice_tab(), "Voice & Extras")
-        self.tabs.addTab(self._build_safety_tab(), "Safety & Privacy")
-        self.tabs.addTab(self._build_macros_tab(), "Macros & Notes")
-        self.tabs.addTab(self._build_teach_tab(), "Teach Mode")
-        self.tabs.addTab(self._build_history_tab(), "History & Latency")
-        self.tabs.addTab(self._build_diagnostics_tab(), "Diagnostics")
-        self.tabs.addTab(self._build_about_tab(), "About")
+        # Every tab scrolls: tab content minimum heights (Teach ~700px,
+        # more under Windows scaling) must never force the dialog to
+        # full screen height or block shrinking it.
+        for builder, label in (
+                (self._build_models_tab, "Models & $0"),
+                (self._build_keys_tab, "API Keys"),
+                (self._build_voice_tab, "Voice & Extras"),
+                (self._build_safety_tab, "Safety & Privacy"),
+                (self._build_macros_tab, "Macros & Notes"),
+                (self._build_teach_tab, "Teach Mode"),
+                (self._build_history_tab, "History & Latency"),
+                (self._build_diagnostics_tab, "Diagnostics"),
+                (self._build_about_tab, "About")):
+            self.tabs.addTab(self._scroll_tab(builder()), label)
         self._diag_loaded = False
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self.tabs.setCurrentIndex(max(0, min(TAB_ABOUT, initial_tab)))
@@ -436,13 +518,58 @@ class SettingsDialog(QDialog):
         save_btn.setObjectName("PrimaryBtn")
         save_btn.clicked.connect(self._save)
         foot.addWidget(save_btn)
+        # Native bottom-right size grip as a reliable extra handle.
+        self._size_grip = QSizeGrip(self)
+        foot.addWidget(self._size_grip, 0,
+                       Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignRight)
         root.addLayout(foot)
         # Easy resize: watch mouse on the dialog and every child so the
         # generous edge/corner grab bands work everywhere.
         self.installEventFilter(self)
         for child in self.findChildren(QWidget):
             child.setMouseTracking(True)
-            child.installEventFilter(self)
+        # App-level filter: catches children created later (popups,
+        # scroll viewports) that would otherwise eat edge mouse events.
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+
+    @staticmethod
+    def _scroll_tab(widget):
+        """Wrap a tab page in a scroll area so it can shrink freely."""
+        if isinstance(widget, QScrollArea):
+            return widget
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        widget.setSizePolicy(QSizePolicy.Policy.Expanding,
+                             QSizePolicy.Policy.Expanding)
+        scroll.setWidget(widget)
+        # Keep Teach Mode drag-and-drop working through the viewport.
+        if widget.acceptDrops():
+            scroll.setAcceptDrops(True)
+            scroll.viewport().setAcceptDrops(True)
+            scroll.viewport().installEventFilter(widget)
+        return scroll
+
+    def _persist_geometry(self) -> None:
+        geo = self.geometry()
+        save_remembered_geometry(
+            (geo.x(), geo.y(), geo.width(), geo.height()),
+            self._geometry_path)
+
+    def closeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        self._persist_geometry()
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+        super().closeEvent(event)
+
+    def done(self, result) -> None:  # noqa: N802 (Qt naming)
+        self._persist_geometry()
+        super().done(result)
 
     # ---------------- Window placement: left side of screen ----------------
     def showEvent(self, event) -> None:  # noqa: N802 (Qt naming)
@@ -453,8 +580,17 @@ class SettingsDialog(QDialog):
 
     # ---------------- Easy resize from all sides ----------------
     def _dialog_pos(self, global_pos) -> tuple[int, int]:
-        local = self.mapFromGlobal(global_pos)
-        return (int(local.x()), int(local.y()))
+        # Client-area coordinates via the client origin on screen.
+        # geometry()/setGeometry() are client geometry (frame excluded),
+        # so resize math must stay in client space — feeding frame
+        # geometry back into setGeometry grows the window by the frame
+        # thickness on every drag.
+        origin = self.mapToGlobal(QPoint(0, 0))
+        return (int(global_pos.x() - origin.x()),
+                int(global_pos.y() - origin.y()))
+
+    def _frame_size(self) -> tuple[int, int]:
+        return (self.width(), self.height())
 
     def _apply_resize_cursor(self, zone) -> None:
         if zone:
@@ -464,7 +600,7 @@ class SettingsDialog(QDialog):
 
     def _resize_press(self, global_pos) -> bool:
         zone = resize_hit_zone(self._dialog_pos(global_pos),
-                               (self.width(), self.height()))
+                               self._frame_size())
         if not zone:
             return False
         self._resize_zone = zone
@@ -472,6 +608,13 @@ class SettingsDialog(QDialog):
         geo = self.geometry()
         self._resize_start_geo = (geo.x(), geo.y(), geo.width(), geo.height())
         self._apply_resize_cursor(zone)
+        # Grab the mouse so move/release keep arriving even when the
+        # pointer leaves the dialog or crosses child widgets.
+        try:
+            self.grabMouse()
+            self._resize_grabbed = True
+        except Exception:
+            self._resize_grabbed = False
         return True
 
     def _resize_move(self, global_pos) -> bool:
@@ -484,7 +627,7 @@ class SettingsDialog(QDialog):
             self.setGeometry(x, y, w, h)
             return True
         zone = resize_hit_zone(self._dialog_pos(global_pos),
-                               (self.width(), self.height()))
+                               self._frame_size())
         self._apply_resize_cursor(zone)
         return bool(zone)
 
@@ -494,10 +637,26 @@ class SettingsDialog(QDialog):
         self._resize_zone = None
         self._resize_start_pos = None
         self._resize_start_geo = None
+        if getattr(self, "_resize_grabbed", False):
+            try:
+                self.releaseMouse()
+            except Exception:
+                pass
+            self._resize_grabbed = False
         self.unsetCursor()
+        self._persist_geometry()
         return True
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        # App-level filter: only act on events inside this dialog
+        # (or while a resize drag is grabbed), never other windows.
+        if not self._resize_zone:
+            if not self.isVisible():
+                return super().eventFilter(watched, event)
+            if watched is not self and not (
+                    isinstance(watched, QWidget)
+                    and self.isAncestorOf(watched)):
+                return super().eventFilter(watched, event)
         etype = event.type()
         if etype in (QEvent.Type.MouseButtonPress,
                      QEvent.Type.MouseMove,
@@ -556,14 +715,11 @@ class SettingsDialog(QDialog):
         if screen is None:
             return
         avail = screen.availableGeometry()
-        size = self.size()
-        x, y, w, h = left_aligned_geometry(
+        remembered = load_remembered_geometry(self._geometry_path)
+        x, y, w, h = default_settings_geometry(
             (avail.x(), avail.y(), avail.width(), avail.height()),
-            (size.width(), size.height()),
-        )
-        if (w, h) != (size.width(), size.height()):
-            self.resize(w, h)
-        self.move(x, y)
+            remembered)
+        self.setGeometry(x, y, w, h)
 
     # ---------------- Tab 0: Models & $0 Free-Tier Guard ----------------
     def _build_models_tab(self) -> QWidget:

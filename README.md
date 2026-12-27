@@ -5,6 +5,7 @@
 [![Version](https://img.shields.io/badge/Version-v1.4.0-34d399?style=flat-square)](https://github.com/tasirm/zero)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%2F%2010-0078D4?style=flat-square)](#quick-start)
 [![Cost](https://img.shields.io/badge/Cost-%240%20Free%20Tier-34d399?style=flat-square)](#key-features)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
 
 **Zero** is a fast, local-first autonomous **AI voice & screen desktop agent for Windows 11 & 10** — a **$0 free-tier alternative to OpenAI Skydive**, and a Windows-first alternative to DeskDive and Nūs. Talk to your computer in **English or Hinglish**, watch Zero click/type/navigate, interrupt it mid-task, ask it to *show* you where something is instead of clicking, teach it workflows once and replay them, and keep full control with a unified policy engine, per-app permissions, and a privacy centre.
 
@@ -71,7 +72,7 @@ Crafted by **Tasir** ([@tasirm](https://github.com/tasirm)) · Live site: **[htt
 - **Phone remote, routines, macros, clipboard history, workspaces** — control Zero from your phone, schedule routines, one-click macro pills.
 
 ### Distribution
-- Fixed EXE release workflow (builds `run.pyw`, versioned asset + SHA256 checksum), Inno Setup per-user installer, Winget templates, opt-in update checks, first-run wizard, opt-in redacted crash diagnostics. See `packaging/README.md`. **Honest status:** builds are **unsigned until the maintainer adds a code-signing certificate** (Windows SmartScreen may warn), and a **LICENSE file is still pending the maintainer's choice** — until then, treat the code as source-available for personal evaluation, not yet formally open-source licensed.
+- Fixed EXE release workflow (builds `run.pyw`, versioned asset + SHA256 checksum), Inno Setup per-user installer, Winget templates, opt-in update checks, first-run wizard, opt-in redacted crash diagnostics. See `packaging/README.md`. **Honest status:** Zero is open source under the [MIT License](LICENSE). Release builds are currently **unsigned** (v1.5.1 included; Windows SmartScreen may warn — *More info → Run anyway*) while free code signing via SignPath Foundation is being set up; see the [Code Signing Policy](CODE_SIGNING_POLICY.md).
 
 ---
 
@@ -192,3 +193,12 @@ Zero is developed by Tasir with AI coding agents (Muse + Google Antigravity) sha
 - **Creator:** Tasir — GitHub [@tasirm](https://github.com/tasirm)
 - **Website:** [https://askzero.vercel.app](https://askzero.vercel.app)
 - **Architecture:** Standalone native Python + warm C# UIAutomationClient multi-provider AI engine.
+
+## License
+
+Zero is open source under the [MIT License](LICENSE).
+
+## Code Signing
+
+Release signing follows the [Code Signing Policy](CODE_SIGNING_POLICY.md).
+Free code signing provided by SignPath.io, certificate by SignPath Foundation

@@ -24,8 +24,7 @@ For a release `1.5.0` (example):
 2. `__RELEASE_DATE_YYYY-MM-DD__` -> the release date, e.g. `2026-01-15`.
 3. `__SHA256_OF_INSTALLER__` -> the SHA-256 from
    `Zero-1.5.0-setup.exe.sha256`, uppercase hex, no filename.
-4. `__LICENSE__` -> the repository's actual license identifier once a
-   license is chosen (e.g. `MIT`). Do not invent one.
+4. License is already set to `MIT` in the locale manifest.
 
 ## Validate locally
 

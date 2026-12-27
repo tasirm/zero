@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased — MIT license + SignPath code signing prep
+
+### Added
+- `LICENSE` (MIT, Copyright (c) 2026 Tasir) — Zero is now formally
+  open source.
+- `CODE_SIGNING_POLICY.md` and `docs/signpath-setup.md`: free code
+  signing via SignPath Foundation (manual approval per release,
+  GitHub Actions trusted build). Current releases (v1.5.1) remain
+  unsigned until SignPath approval; SmartScreen may warn.
+- Winget locale manifest license set to MIT.
+
 ## Unreleased — README + website refresh
 
 ### Changed

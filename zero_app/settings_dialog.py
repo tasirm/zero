@@ -5,9 +5,10 @@ History/Latency."""
 from __future__ import annotations
 
 import datetime
+from contextlib import contextmanager
 from typing import Callable
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import (
     QApplication,
@@ -93,6 +94,111 @@ def left_aligned_geometry(available, size, margin: int = 12):
     return (x, y, w, h)
 
 
+# ---------------- Easy resize from all sides (pure helpers) ----------------
+RESIZE_MARGIN = 10
+RESIZE_MIN_WIDTH = 700
+RESIZE_MIN_HEIGHT = 500
+
+_RESIZE_CURSORS = {
+    "left": Qt.CursorShape.SizeHorCursor,
+    "right": Qt.CursorShape.SizeHorCursor,
+    "top": Qt.CursorShape.SizeVerCursor,
+    "bottom": Qt.CursorShape.SizeVerCursor,
+    "top-left": Qt.CursorShape.SizeFDiagCursor,
+    "bottom-right": Qt.CursorShape.SizeFDiagCursor,
+    "top-right": Qt.CursorShape.SizeBDiagCursor,
+    "bottom-left": Qt.CursorShape.SizeBDiagCursor,
+}
+
+
+def resize_hit_zone(pos, size, margin: int = RESIZE_MARGIN):
+    """Which edge/corner of a window ``pos`` is grabbing, or None.
+
+    ``pos`` is (x, y) in window coordinates, ``size`` is (width, height).
+    Corners win over edges. The grab band is ``margin`` px wide on every
+    side — much more generous than the native frame border.
+    """
+    x, y = int(pos[0]), int(pos[1])
+    w, h = int(size[0]), int(size[1])
+    m = max(1, int(margin))
+    if x < 0 or y < 0 or x >= w or y >= h:
+        return None
+    left, right = x < m, x >= w - m
+    top, bottom = y < m, y >= h - m
+    if top and left:
+        return "top-left"
+    if top and right:
+        return "top-right"
+    if bottom and left:
+        return "bottom-left"
+    if bottom and right:
+        return "bottom-right"
+    if left:
+        return "left"
+    if right:
+        return "right"
+    if top:
+        return "top"
+    if bottom:
+        return "bottom"
+    return None
+
+
+def resized_geometry(start, zone, dx: int, dy: int,
+                     min_width: int = RESIZE_MIN_WIDTH,
+                     min_height: int = RESIZE_MIN_HEIGHT):
+    """New (x, y, w, h) after dragging ``zone`` by (dx, dy) from ``start``.
+
+    The opposite edge stays fixed; size is clamped to the minimums (when
+    clamping a left/top drag, the fixed right/bottom edge does not move).
+    """
+    x, y, w, h = (int(v) for v in start)
+    dx, dy = int(dx), int(dy)
+    if zone in ("left", "top-left", "bottom-left"):
+        new_w = max(min_width, w - dx)
+        x = x + (w - new_w)
+        w = new_w
+    elif zone in ("right", "top-right", "bottom-right"):
+        w = max(min_width, w + dx)
+    if zone in ("top", "top-left", "top-right"):
+        new_h = max(min_height, h - dy)
+        y = y + (h - new_h)
+        h = new_h
+    elif zone in ("bottom", "bottom-left", "bottom-right"):
+        h = max(min_height, h + dy)
+    return (x, y, w, h)
+
+
+@contextmanager
+def minimized_popover(popover):
+    """Hide Zero's main window while Settings is open, then restore it.
+
+    Only restores when the popover was visible before — a deliberately
+    hidden (tray-only) popover is never resurrected. Restoration happens
+    even when the dialog raises.
+    """
+    was_visible = False
+    try:
+        was_visible = bool(popover is not None and popover.isVisible())
+    except Exception:
+        was_visible = False
+    if was_visible:
+        try:
+            popover.hide()
+        except Exception:
+            was_visible = False
+    try:
+        yield was_visible
+    finally:
+        if was_visible:
+            try:
+                popover.show()
+                popover.raise_()
+                popover.activateWindow()
+            except Exception:
+                pass
+
+
 class _TeachTabWidget(QWidget):
     """Teach tab that accepts drag-and-drop of .zero-skill / .zip files."""
 
@@ -123,12 +229,25 @@ class _TeachTabWidget(QWidget):
 
 
 class _TapCaptureOverlay(QWidget):
-    """Full-screen transparent overlay capturing one mouse tap (Esc cancels)."""
+    """Full-screen transparent overlay capturing mouse taps.
 
-    def __init__(self, on_tap, on_cancel=None) -> None:
+    Single mode: one tap (or Esc to cancel) closes the overlay.
+    Multi mode: every tap adds a numbered marker and stays open until
+    Enter, the on-screen Done button, or Esc — all three finish the
+    session KEEPING the tapped points (delete steps afterwards in the
+    list if needed). ``on_tap(x, y)`` may return a label string for the
+    marker, or False/None to reject the tap (no marker is drawn).
+    """
+
+    def __init__(self, on_tap, on_cancel=None, multi: bool = False,
+                 on_finish=None, markers=None) -> None:
         super().__init__(None)
         self._on_tap = on_tap
         self._on_cancel = on_cancel
+        self._on_finish = on_finish
+        self._multi = bool(multi)
+        # markers: list of (x, y, label) in global coordinates
+        self.markers: list[tuple[int, int, str]] = list(markers or [])
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -136,14 +255,35 @@ class _TapCaptureOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setCursor(Qt.CursorShape.CrossCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        label = QLabel(
-            "🎯 Tap the exact spot to map  ·  Esc cancels", self)
+        text = (
+            "🎯 Multi-point: tap each spot — Enter / Done / Esc finishes "
+            "and keeps the points"
+            if self._multi else
+            "🎯 Tap the exact spot to map  ·  Esc cancels")
+        label = QLabel(text, self)
         label.setStyleSheet(
             "background: rgba(10,14,24,220); color: #F2F4F8; "
             "font-size: 16px; font-weight: 600; padding: 10px 18px; "
             "border-radius: 10px;")
         label.adjustSize()
         self._label = label
+        self._done_btn = None
+        if self._multi:
+            btn = QPushButton("✓ Done", self)
+            btn.setStyleSheet(
+                "background: #2563EB; color: white; font-size: 15px; "
+                "font-weight: 700; padding: 10px 22px; border-radius: 10px;")
+            btn.adjustSize()
+            btn.clicked.connect(self.finish)
+            self._done_btn = btn
+        self._update_counter()
+
+    def _update_counter(self) -> None:
+        if self._multi:
+            base = ("🎯 Multi-point: tap each spot — Enter / Done / Esc "
+                    "finishes and keeps the points")
+            self._label.setText(f"{base}  ·  {len(self.markers)} tapped")
+            self._label.adjustSize()
 
     def showEvent(self, event) -> None:  # noqa: N802
         screen = QApplication.primaryScreen()
@@ -153,23 +293,62 @@ class _TapCaptureOverlay(QWidget):
             self._label.move(
                 geo.x() + max(0, (geo.width() - self._label.width()) // 2),
                 geo.y() + 24)
+            if self._done_btn is not None:
+                self._done_btn.move(
+                    geo.x() + geo.width() - self._done_btn.width() - 24,
+                    geo.y() + 24)
         super().showEvent(event)
+        self.raise_()
         self.activateWindow()
         self.setFocus()
 
     def paintEvent(self, event) -> None:  # noqa: N802
-        from PySide6.QtGui import QColor, QPainter
+        from PySide6.QtGui import QColor, QFont, QPainter, QPen
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor(56, 189, 248, 28))
+        origin = self.geometry().topLeft()
+        for i, (gx, gy, _label) in enumerate(self.markers, 1):
+            cx, cy = gx - origin.x(), gy - origin.y()
+            painter.setPen(QPen(QColor(37, 99, 235), 3))
+            painter.setBrush(QColor(37, 99, 235, 220))
+            painter.drawEllipse(cx - 16, cy - 16, 32, 32)
+            painter.setPen(QColor(255, 255, 255))
+            painter.setFont(QFont("Sans", 13, QFont.Weight.Bold))
+            painter.drawText(cx - 16, cy - 16, 32, 32,
+                             Qt.AlignmentFlag.AlignCenter, str(i))
+
+    def finish(self) -> None:
+        """End a multi-point session, keeping tapped points."""
+        markers = list(self.markers)
+        self.close()
+        if self._on_finish is not None:
+            self._on_finish(markers)
+        elif self._on_cancel is not None:
+            self._on_cancel()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         pos = event.globalPosition().toPoint()
-        self.close()
-        if self._on_tap is not None:
-            self._on_tap(int(pos.x()), int(pos.y()))
+        x, y = int(pos.x()), int(pos.y())
+        if not self._multi:
+            self.close()
+            if self._on_tap is not None:
+                self._on_tap(x, y)
+            return
+        result = self._on_tap(x, y) if self._on_tap is not None else None
+        if result:
+            label = result if isinstance(result, str) else f"Spot {len(self.markers) + 1}"
+            self.markers.append((x, y, label))
+            self._update_counter()
+            self.update()
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
-        if event.key() == Qt.Key.Key_Escape:
+        key = event.key()
+        if self._multi and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter,
+                                   Qt.Key.Key_Escape):
+            # Esc finishes and KEEPS points in multi mode (documented in
+            # the overlay banner); delete steps later if unwanted.
+            self.finish()
+        elif key == Qt.Key.Key_Escape:
             self.close()
             if self._on_cancel is not None:
                 self._on_cancel()
@@ -211,11 +390,18 @@ class SettingsDialog(QDialog):
         self._on_run_skill = on_run_skill
         self._mapped_recorder = MappedRecorder()
         self._tap_overlay = None
+        self._positioned_once = False
+        self._resize_zone = None
+        self._resize_start_pos = None
+        self._resize_start_geo = None
+        self._multi_session = None
         self._key_inputs: dict[str, QLineEdit] = {}
         self._key_status: dict[str, QLabel] = {}
 
         self.setWindowTitle("Zero Settings")
         self.resize(840, 640)
+        self.setMinimumSize(RESIZE_MIN_WIDTH, RESIZE_MIN_HEIGHT)
+        self.setMouseTracking(True)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
@@ -251,11 +437,99 @@ class SettingsDialog(QDialog):
         save_btn.clicked.connect(self._save)
         foot.addWidget(save_btn)
         root.addLayout(foot)
+        # Easy resize: watch mouse on the dialog and every child so the
+        # generous edge/corner grab bands work everywhere.
+        self.installEventFilter(self)
+        for child in self.findChildren(QWidget):
+            child.setMouseTracking(True)
+            child.installEventFilter(self)
 
     # ---------------- Window placement: left side of screen ----------------
     def showEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         super().showEvent(event)
-        self._position_on_left()
+        if not self._positioned_once:
+            self._positioned_once = True
+            self._position_on_left()
+
+    # ---------------- Easy resize from all sides ----------------
+    def _dialog_pos(self, global_pos) -> tuple[int, int]:
+        local = self.mapFromGlobal(global_pos)
+        return (int(local.x()), int(local.y()))
+
+    def _apply_resize_cursor(self, zone) -> None:
+        if zone:
+            self.setCursor(_RESIZE_CURSORS[zone])
+        else:
+            self.unsetCursor()
+
+    def _resize_press(self, global_pos) -> bool:
+        zone = resize_hit_zone(self._dialog_pos(global_pos),
+                               (self.width(), self.height()))
+        if not zone:
+            return False
+        self._resize_zone = zone
+        self._resize_start_pos = global_pos
+        geo = self.geometry()
+        self._resize_start_geo = (geo.x(), geo.y(), geo.width(), geo.height())
+        self._apply_resize_cursor(zone)
+        return True
+
+    def _resize_move(self, global_pos) -> bool:
+        if self._resize_zone and self._resize_start_pos is not None:
+            dx = int(global_pos.x() - self._resize_start_pos.x())
+            dy = int(global_pos.y() - self._resize_start_pos.y())
+            x, y, w, h = resized_geometry(
+                self._resize_start_geo, self._resize_zone, dx, dy,
+                self.minimumWidth(), self.minimumHeight())
+            self.setGeometry(x, y, w, h)
+            return True
+        zone = resize_hit_zone(self._dialog_pos(global_pos),
+                               (self.width(), self.height()))
+        self._apply_resize_cursor(zone)
+        return bool(zone)
+
+    def _resize_release(self) -> bool:
+        if not self._resize_zone:
+            return False
+        self._resize_zone = None
+        self._resize_start_pos = None
+        self._resize_start_geo = None
+        self.unsetCursor()
+        return True
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        etype = event.type()
+        if etype in (QEvent.Type.MouseButtonPress,
+                     QEvent.Type.MouseMove,
+                     QEvent.Type.MouseButtonRelease):
+            try:
+                global_pos = event.globalPosition().toPoint()
+            except Exception:
+                return super().eventFilter(watched, event)
+            if etype == QEvent.Type.MouseButtonPress:
+                if event.button() == Qt.MouseButton.LeftButton and \
+                        self._resize_press(global_pos):
+                    return True
+            elif etype == QEvent.Type.MouseMove:
+                if self._resize_move(global_pos):
+                    return True
+            elif etype == QEvent.Type.MouseButtonRelease:
+                if self._resize_release():
+                    return True
+        return super().eventFilter(watched, event)
+
+    # ---------------- Hide while tapping mapped points ----------------
+    def _hide_for_tap(self) -> None:
+        """Settings disappears so the user can tap anywhere freely."""
+        self.hide()
+
+    def _restore_after_tap(self) -> None:
+        """Settings reappears (same tab/form/geometry) after tapping."""
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        if hasattr(self, "mapped_label_edit"):
+            self.mapped_label_edit.setFocus()
 
     def _position_on_left(self) -> None:
         """Open flush to the left edge of the relevant screen.
@@ -1109,6 +1383,13 @@ class SettingsDialog(QDialog):
         scroll_btn = QPushButton("Tap Scroll Spot")
         scroll_btn.clicked.connect(lambda: self.start_mapping("scroll_at"))
         map_row.addWidget(scroll_btn)
+        self.map_multi_btn = QPushButton("🎯 Multi-point")
+        self.map_multi_btn.setToolTip(
+            "Tap many spots in one session — each tap becomes a mapped "
+            "step with a numbered marker. Enter, Done, or Esc finishes "
+            "and keeps the points. Settings hides while you tap.")
+        self.map_multi_btn.clicked.connect(self.start_multipoint)
+        map_row.addWidget(self.map_multi_btn)
         right.addLayout(map_row)
         kb_row = QHBoxLayout()
         self.mapped_type_edit = QLineEdit()
@@ -1371,17 +1652,152 @@ class SettingsDialog(QDialog):
         return True
 
     def start_mapping(self, action: str = "click_at") -> None:
+        """Single tap: Settings hides, overlay captures, Settings returns."""
         self.teach_status_lbl.setText(
             "🎯 Maximize the target window, set zoom to 100%, then tap the "
             "exact spot (Esc cancels).")
+
+        def _tapped(x, y):
+            self._restore_after_tap()
+            try:
+                self.record_mapped_tap(x, y, action=action)
+            except Exception as exc:  # failsafe: dialog is already back
+                self.teach_status_lbl.setText(f"Mapping failed: {exc}")
+
+        def _cancelled():
+            self._restore_after_tap()
+            self.teach_status_lbl.setText("Mapping cancelled.")
+
+        self._tap_overlay = _TapCaptureOverlay(on_tap=_tapped,
+                                               on_cancel=_cancelled)
+        self._hide_for_tap()
+        try:
+            self._tap_overlay.show()
+            self._tap_overlay.raise_()
+            self._tap_overlay.activateWindow()
+            self._tap_overlay.setFocus()
+        except Exception:
+            self._restore_after_tap()
+            raise
+
+    # -- Multi-point mapping: many taps, one session --
+    def start_multipoint(self) -> None:
+        base = self.mapped_label_edit.text().strip()
+        self._multi_session = {
+            "base_label": base,
+            "count": 0,
+            "markers": [],
+            "prompted_windows": set(),
+        }
+        self.teach_status_lbl.setText(
+            "🎯 Multi-point: maximize the window, zoom 100%, tap each spot. "
+            "Enter / Done / Esc finishes and keeps the points.")
+        self._show_multipoint_overlay()
+
+    def _show_multipoint_overlay(self) -> None:
+        session = self._multi_session or {}
         self._tap_overlay = _TapCaptureOverlay(
-            on_tap=lambda x, y: self.record_mapped_tap(x, y, action=action),
-            on_cancel=lambda: self.teach_status_lbl.setText("Mapping cancelled."))
-        self._tap_overlay.show()
+            on_tap=self._on_multipoint_tap,
+            multi=True,
+            on_finish=self._finish_multipoint,
+            markers=list(session.get("markers", [])))
+        self._hide_for_tap()
+        try:
+            self._tap_overlay.show()
+            self._tap_overlay.raise_()
+            self._tap_overlay.activateWindow()
+            self._tap_overlay.setFocus()
+        except Exception:
+            self._restore_after_tap()
+            raise
+
+    def _on_multipoint_tap(self, x: int, y: int):
+        """Record one multi-point tap; return its marker label or False."""
+        session = self._multi_session
+        if session is None:
+            return False
+        from .win_platform import mapped_window_context
+        try:
+            context = mapped_window_context(int(x), int(y))
+        except Exception:
+            context = {"rect": (0, 0, 1920, 1080), "maximized": True,
+                       "app": "", "title": "", "screen_size": (1920, 1080),
+                       "dpi_scale": 1.0, "zoom_percent": 100, "hwnd": 0}
+        window_key = (str(context.get("app", "")),
+                      str(context.get("title", "")),
+                      tuple(context.get("rect") or ()))
+        if not context.get("maximized") and \
+                window_key not in session["prompted_windows"]:
+            session["prompted_windows"].add(window_key)
+            # Pause the session: close overlay, show Settings, prompt.
+            if self._tap_overlay is not None:
+                session["markers"] = list(self._tap_overlay.markers)
+                self._tap_overlay.close()
+            self._restore_after_tap()
+            answer = QMessageBox.question(
+                self, "Window not maximized",
+                "This window is not fully maximized. Mapped skills replay "
+                "most exactly when the window is maximized and zoom is "
+                "100%.\n\nYes = maximize it first, then continue tapping "
+                "(this tap is not recorded).\nNo = record this point "
+                "anyway and keep tapping.\nCancel = finish multi-point, "
+                "keeping points tapped so far.",
+                QMessageBox.StandardButton.Yes
+                | QMessageBox.StandardButton.No
+                | QMessageBox.StandardButton.Cancel)
+            if answer == QMessageBox.StandardButton.Cancel:
+                self._finish_multipoint(session["markers"])
+                return False
+            if answer == QMessageBox.StandardButton.Yes:
+                hwnd = int(context.get("hwnd") or 0)
+                if hwnd:
+                    from .win_platform import focus_window, set_window_state
+                    set_window_state(hwnd, "maximize")
+                    focus_window(hwnd)
+                self.teach_status_lbl.setText(
+                    "Window maximized — set zoom to 100%, keep tapping.")
+                self._show_multipoint_overlay()
+                return False
+            # No: record this point, then resume the overlay.
+            label = self._record_multipoint_step(x, y, context)
+            if label:
+                session["markers"].append((int(x), int(y), label))
+            self._show_multipoint_overlay()
+            return False  # marker already added via session markers
+        return self._record_multipoint_step(x, y, context)
+
+    def _record_multipoint_step(self, x: int, y: int, context: dict):
+        session = self._multi_session
+        if session is None:
+            return False
+        session["count"] += 1
+        base = session.get("base_label") or "Spot"
+        label = f"{base} {session['count']}"
+        ok = self.record_mapped_tap(
+            int(x), int(y), action="click_at", context=context,
+            confirm_not_maximized=False, label_override=label)
+        return label if ok else False
+
+    def _finish_multipoint(self, markers=None) -> None:
+        session = self._multi_session
+        count = int(session.get("count", 0)) if session else 0
+        self._multi_session = None
+        self._tap_overlay = None
+        self._restore_after_tap()
+        self._refresh_mapped_list()
+        self._refresh_teach_preview()
+        if count:
+            self.teach_status_lbl.setText(
+                f"🎯 Multi-point done: {count} point(s) mapped and kept. "
+                "Rename/reorder/delete steps, add typing/keys, then Save Skill.")
+        else:
+            self.teach_status_lbl.setText(
+                "Multi-point finished — no points tapped.")
 
     def record_mapped_tap(self, x: int, y: int, action: str = "click_at",
                           context: dict | None = None,
-                          confirm_not_maximized: bool = True) -> bool:
+                          confirm_not_maximized: bool = True,
+                          label_override: str | None = None) -> bool:
         """Record one tapped point. ``context`` injectable for tests."""
         if context is None:
             from .win_platform import mapped_window_context
@@ -1409,7 +1825,8 @@ class SettingsDialog(QDialog):
                     "Window maximized — set zoom to 100%, then tap the spot again.")
                 self.start_mapping(action)
                 return False
-        label = self.mapped_label_edit.text().strip() or "mapped point"
+        label = (label_override or self.mapped_label_edit.text().strip()
+                 or "mapped point")
         step = self._mapped_recorder.tap(
             int(x), int(y), tuple(context["rect"]), label=label,
             app=str(context.get("app", "")),

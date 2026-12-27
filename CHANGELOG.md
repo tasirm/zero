@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased — Settings/Teach UX: minimise, hide-on-tap, multi-point, resize
+
+### Changed
+- **Main window minimises when Settings opens** and returns afterwards
+  (only if it was visible — tray-only usage is never resurrected).
+- **Settings disappears while tapping mapped points** (single tap,
+  scroll spot, and multi-point) so you can tap freely anywhere; it
+  reappears with the same tab/form state after the tap, on Esc cancel,
+  and even if recording fails.
+- **Multi-point mapping**: **🎯 Multi-point** keeps the overlay up —
+  tap many spots in one session, each becomes a numbered mapped step
+  with a visible marker. Enter, the Done button, or Esc finishes and
+  **keeps** the points (rename/reorder/delete afterwards). The
+  not-maximized prompt appears once per window.
+- **Settings resizes easily from all sides**: generous 10px grab bands
+  on every edge and corner with proper cursors and minimum-size
+  clamping; left-side opening placement is unchanged, and resizing or
+  tap-hide/show no longer snaps the window back.
+
 ## Unreleased — Mapped skills (tap exact points, maximized + zoom 100%)
 
 ### Added

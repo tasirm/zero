@@ -52,7 +52,7 @@ from .voice_guard import is_suspicious_transcript, wav_duration_seconds
 from .remote_server import PhoneRemoteServer
 from .routines import RoutineStore
 from .screen_map_overlay import ScreenMapOverlay
-from .settings_dialog import SettingsDialog
+from .settings_dialog import SettingsDialog, minimized_popover
 from .smart_actions import pick_model_profile, try_smart_local_action
 from .theme import build_qss, make_app_icon
 from .uia_backend import UIABackend
@@ -2932,7 +2932,10 @@ class ZeroController:
                 on_rerun_task=self.submit_task,
                 on_run_skill=self._run_taught_skill,
             )
-            dlg.exec()
+            # Main window minimises while Settings is open; restored
+            # afterwards only if it was visible before (tray-only stays).
+            with minimized_popover(self.popover):
+                dlg.exec()
         except Exception as exc:
             err = scrub_secret(f"Settings failed to open: {exc}")
             self.popover.add_step(f"✕ {err}", "#F05665")

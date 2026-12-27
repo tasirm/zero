@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional semver override for the staged filename (defaults to pyproject.toml version)"
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -22,32 +27,90 @@ jobs:
           python-version: "3.12"
           cache: pip
 
+      - name: Resolve release version
+        id: version
+        shell: pwsh
+        run: |
+          $raw = ""
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            $raw = "${{ github.ref_name }}".TrimStart("v")
+          } elseif ("${{ inputs.version }}" -ne "") {
+            $raw = "${{ inputs.version }}".Trim().TrimStart("v")
+          } else {
+            $raw = (python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'])").Trim()
+          }
+          if ($raw -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid semantic version: '$raw'"
+          }
+          $isPre = if ($raw -match '-') { "true" } else { "false" }
+          "version=$raw" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$isPre" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved version=$raw prerelease=$isPre"
+
       - name: Install dependencies + PyInstaller
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pyinstaller
+          pip install -r requirements.txt pyinstaller
 
       - name: Build Zero.exe
+        shell: pwsh
         run: |
-          pyinstaller --noconfirm --clean --onefile --windowed `
+          # Keep this flag list in sync with packaging/build_installer.ps1.
+          python -m PyInstaller --noconfirm --clean --onefile --windowed `
             --name Zero `
-            --icon assets/zero_icon.ico `
+            --icon assets/zero.ico `
             --add-data "assets;assets" `
-            --hidden-import zero_app.providers `
-            --hidden-import zero_app.browser_dom `
-            --hidden-import zero_app.icon_matcher `
-            --hidden-import zero_app.local_router `
-            main.py
+            --collect-submodules zero_app `
+            --hidden-import zero_app.updater `
+            --hidden-import zero_app.first_run `
+            --hidden-import zero_app.crash_diagnostics `
+            --hidden-import sounddevice `
+            --hidden-import keyring `
+            --hidden-import keyring.backends.Windows `
+            --hidden-import uiautomation `
+            --hidden-import pythoncom `
+            --hidden-import win32com.client `
+            --hidden-import win32clipboard `
+            --hidden-import win32con `
+            --hidden-import mss `
+            --hidden-import PIL.Image `
+            --hidden-import websockets `
+            --hidden-import httpx `
+            --hidden-import edge_tts `
+            run.pyw
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "dist\Zero.exe")) {
+            throw "PyInstaller finished without producing dist\Zero.exe"
+          }
+
+      - name: Stage versioned asset and SHA-256 checksum
+        shell: pwsh
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $assetName = "Zero-$version-windows-x64.exe"
+          $stageDir = "release"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          $assetPath = Join-Path $stageDir $assetName
+          Copy-Item "dist\Zero.exe" $assetPath -Force
+          $hash = (Get-FileHash $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $assetName" | Out-File -FilePath "$assetPath.sha256" -Encoding ascii -NoNewline
+          Write-Host "Staged $assetPath"
+          Write-Host "SHA256=$hash"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: Zero-Windows-EXE
-          path: dist/Zero.exe
+          path: |
+            release/Zero-${{ steps.version.outputs.version }}-windows-x64.exe
+            release/Zero-${{ steps.version.outputs.version }}-windows-x64.exe.sha256
+          if-no-files-found: error
 
       - name: Attach to GitHub Release (on tag)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/Zero.exe
+          prerelease: ${{ steps.version.outputs.prerelease == 'true' }}
+          files: |
+            release/Zero-${{ steps.version.outputs.version }}-windows-x64.exe
+            release/Zero-${{ steps.version.outputs.version }}-windows-x64.exe.sha256

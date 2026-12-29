@@ -151,11 +151,19 @@ def coerce_image(source: Any, size: Optional[tuple[int, int]] = None) -> Image.I
     raise TypeError(f"cannot coerce {type(source).__name__} to an image")
 
 
+def _flat_pixels(image: Image.Image) -> list[int]:
+    """Return grayscale pixel values without triggering Pillow 14 getdata() deprecation."""
+    getter = getattr(image, "get_flattened_data", None)
+    if callable(getter):
+        return list(getter())
+    return list(image.getdata())
+
+
 def average_hash(image: Any, hash_size: int = 8) -> int:
     """Average (aHash) perceptual hash as an int of ``hash_size**2`` bits."""
     gray = coerce_image(image).convert("L").resize(
         (hash_size, hash_size), Image.Resampling.BILINEAR)
-    pixels = list(gray.getdata())
+    pixels = _flat_pixels(gray)
     mean = sum(pixels) / len(pixels)
     value = 0
     for px in pixels:
@@ -167,7 +175,7 @@ def difference_hash(image: Any, hash_size: int = 8) -> int:
     """Difference (dHash) perceptual hash: horizontal gradient signs."""
     gray = coerce_image(image).convert("L").resize(
         (hash_size + 1, hash_size), Image.Resampling.BILINEAR)
-    pixels = list(gray.getdata())
+    pixels = _flat_pixels(gray)
     stride = hash_size + 1
     value = 0
     for row in range(hash_size):
@@ -265,10 +273,9 @@ def diff_signatures(
     b = Image.frombytes("L", (cur.sig_width, cur.sig_height), cur.gray)
     # BOX-resizing the absolute difference to tile resolution gives the mean
     # absolute difference per tile, computed in C.
-    tile_means = list(
+    tile_means = _flat_pixels(
         ImageChops.difference(a, b)
         .resize((cols, rows), Image.Resampling.BOX)
-        .getdata()
     )
     mean_abs = sum(tile_means) / total if total else 0.0
     tile_w = cur.width / cols
